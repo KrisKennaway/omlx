@@ -7,10 +7,22 @@ import mlx.core as mx
 import mlx.nn as nn
 import pytest
 
-from omlx.patches import m1_verify_mma, m1_verify_qmv, qwen35_verify_qmm
+from omlx.patches import m1_ultra, m1_verify_mma, m1_verify_qmv, qwen35_verify_qmm
 from omlx.utils import hardware
 
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+
+
+def test_m1_ultra_routing_follows_device_switch():
+    original = mx.default_device()
+    try:
+        mx.set_default_device(mx.gpu)
+        expected = mx.device_info(mx.gpu)["architecture"] == "applegpu_g13d"
+        assert m1_ultra.is_m1_ultra() == expected
+        mx.set_default_device(mx.cpu)
+        assert not m1_ultra.is_m1_ultra()
+    finally:
+        mx.set_default_device(original)
 
 
 @pytest.fixture

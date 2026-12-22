@@ -7,6 +7,13 @@ import mlx.core as mx
 
 
 @cache
+def _gpu_is_m1_ultra() -> bool:
+    return (
+        mx.metal.is_available()
+        and mx.device_info(mx.gpu)["architecture"] == "applegpu_g13d"
+    )
+
+
 def is_m1_ultra() -> bool:
-    """Return whether MLX is using the M1 Ultra GPU architecture."""
-    return mx.metal.is_available() and mx.device_info().get("architecture") == "applegpu_g13d"
+    """Return whether the current MLX device is an M1 Ultra GPU."""
+    return mx.default_device() == mx.gpu and _gpu_is_m1_ultra()
