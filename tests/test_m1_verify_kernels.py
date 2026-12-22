@@ -7,21 +7,32 @@ import mlx.core as mx
 import mlx.nn as nn
 import pytest
 
-from omlx.patches import m1_ultra, m1_verify_mma, m1_verify_qmv, qwen35_verify_qmm
+from omlx.patches import m1_verify_mma, m1_verify_qmv, qwen35_verify_qmm
 from omlx.utils import hardware
 
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 
 
-def test_m1_ultra_routing_follows_device_switch():
+@pytest.mark.parametrize(
+    "info,expected",
+    [
+        ({"architecture": "applegpu_g13d", "device_name": "Apple M1 Ultra"}, True),
+        ({"architecture": "applegpu_g13d", "device_name": "Apple M1 Max"}, False),
+        ({"architecture": "applegpu_g13s", "device_name": "Apple M1"}, False),
+        ({}, False),
+    ],
+)
+def test_m1_ultra_routing_follows_device_switch(monkeypatch, info, expected):
     original = mx.default_device()
+    monkeypatch.setattr(mx, "device_info", lambda device: info)
+    hardware._gpu_is_m1_ultra.cache_clear()
     try:
         mx.set_default_device(mx.gpu)
-        expected = mx.device_info(mx.gpu)["architecture"] == "applegpu_g13d"
-        assert m1_ultra.is_m1_ultra() == expected
+        assert hardware.is_m1_ultra() == expected
         mx.set_default_device(mx.cpu)
-        assert not m1_ultra.is_m1_ultra()
+        assert not hardware.is_m1_ultra()
     finally:
+        hardware._gpu_is_m1_ultra.cache_clear()
         mx.set_default_device(original)
 
 
