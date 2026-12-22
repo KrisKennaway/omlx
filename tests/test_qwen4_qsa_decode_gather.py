@@ -1189,6 +1189,44 @@ def _official_gathered_tokens(head_scores: mx.array, key_len: int) -> mx.array:
     return tokens
 
 
+@pytest.mark.parametrize("rows,past", [(2, 3070), (3, 8191), (4, 32764)])
+def test_direct_verify_masks_match_causal_selection(monkeypatch, rows, past):
+    rng = np.random.default_rng(126)
+    blocks = (past + rows) // RATIO
+    q = mx.array(rng.standard_normal((1, 4, rows, HEAD_DIM)).astype(np.float16))
+    k = mx.array(rng.standard_normal((1, blocks + 1, HEAD_DIM)).astype(np.float16))
+    monkeypatch.setattr(qsa_fast, "is_m1_ultra", lambda: True)
+    actual = qsa_fast.decode_block_selection_scores_masks(
+        q,
+        k,
+        head_dim=HEAD_DIM,
+        past_len=past,
+        compress_ratio=RATIO,
+        block_topk=TOPK,
+    )
+    expected = []
+    for row in range(rows):
+        end = past + row + 1
+        scores = q[:, :, row : row + 1].astype(mx.float32) @ k[
+            :, None, : end // RATIO
+        ].astype(mx.float32).swapaxes(-1, -2)
+        mask = _official_mask(scores, end).reshape(-1)
+        expected.append(mx.pad(mask, (0, past + rows - end)))
+    assert mx.array_equal(actual, mx.stack(expected)).item()
+
+
+@pytest.mark.parametrize("rows", [1, 2, 3, 4])
+def test_direct_index_scores_match_fp32_product(monkeypatch, rows):
+    rng = np.random.default_rng(101)
+    q = mx.array(rng.standard_normal((1, rows, 4, 128)).astype(np.float16))
+    k = mx.array(rng.standard_normal((1, 8193, 128)).astype(np.float16))
+    monkeypatch.setattr(qsa_fast, "is_m1_ultra", lambda: False)
+    expected = qsa_fast._portable_indexer_head_scores(q, k, 128)
+    monkeypatch.setattr(qsa_fast, "is_m1_ultra", lambda: True)
+    actual = qsa_fast._portable_indexer_head_scores(q, k, 128)
+    assert mx.array_equal(actual.view(mx.uint32), expected.view(mx.uint32)).item()
+
+
 @pytest.mark.parametrize("key_len", [2052, 4100, 8197, 32770, 65539])
 @pytest.mark.parametrize("kind", ["normal", "cutoff_ties", "specials"])
 def test_gathered_decode_tokens_match_the_argpartition_path(key_len, kind):
