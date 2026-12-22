@@ -744,6 +744,7 @@ def decode_block_selection_scores_masks(
         and (heads, head_dim, compress_ratio, block_topk) == (4, 128, 4, 512)
         and index_queries.dtype == mx.float16
         and is_m1_ultra()
+        and _direct_scores_exact(rows)
     ):
         scores = _direct_scores(index_queries, pooled_keys[:, :need_blocks], rows)
         return decode_block_selection_masks_rows(
@@ -1679,6 +1680,25 @@ def _direct_scores(queries, pooled_keys, rows):
     )[0]
 
 
+@functools.cache
+def _direct_scores_exact(rows: int) -> bool:
+    # The scalar selector probe cannot establish the SIMD matrix reduction order.
+    q_key, k_key = mx.random.split(mx.random.key(0))
+    q = mx.random.normal((1, 4, rows, 128), key=q_key).astype(mx.float16)
+    bank = mx.random.normal((1, 641, 128), key=k_key).astype(mx.float16)
+    keys = bank[:, None].astype(mx.float32).swapaxes(-1, -2)
+    serial = mx.concatenate(
+        [q[:, :, i : i + 1].astype(mx.float32) @ keys for i in range(rows)],
+        axis=2,
+    )
+    try:
+        got = _direct_scores(q, bank, rows)
+        return mx.array_equal(got.view(mx.uint32), serial.view(mx.uint32)).item()
+    except RuntimeError as error:
+        _DECODE_SELECT_FAILED[("direct_scores", rows)] = str(error)
+        return False
+
+
 def _portable_indexer_head_scores(
     queries: mx.array,
     pooled_keys: mx.array,
@@ -1696,6 +1716,7 @@ def _portable_indexer_head_scores(
         and pooled_keys.shape == (1, blocks, 128)
         and queries.dtype == pooled_keys.dtype == mx.float16
         and is_m1_ultra()
+        and _direct_scores_exact(query_tokens)
     ):
         return _direct_scores(queries, pooled_keys, query_tokens)
     # Flatten the query-token and index-head axes so MLX emits one FP32 GEMM

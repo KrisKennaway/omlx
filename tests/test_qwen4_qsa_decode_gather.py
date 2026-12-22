@@ -1189,13 +1189,44 @@ def _official_gathered_tokens(head_scores: mx.array, key_len: int) -> mx.array:
     return tokens
 
 
+def test_direct_index_scores_reject_inexact_pipeline(monkeypatch):
+    monkeypatch.setattr(qsa_fast, "is_m1_ultra", lambda: True)
+    monkeypatch.setattr(
+        qsa_fast, "_direct_scores_exact", qsa_fast._direct_scores_exact.__wrapped__
+    )
+    monkeypatch.setattr(
+        qsa_fast,
+        "_direct_scores",
+        lambda q, k, rows: mx.zeros((*q.shape[:-1], k.shape[1])),
+    )
+    q = mx.ones((1, 2, 4, 128), mx.float16)
+    k = mx.ones((1, 8193, 128), mx.float16)
+    actual = qsa_fast._portable_indexer_head_scores(q, k, 128)
+    assert mx.all(actual == 128).item()
+
+
+@pytest.fixture
+def direct_products(monkeypatch):
+    if not qsa_fast.is_m1_ultra():
+        pytest.skip("M1 Ultra only")
+    direct = qsa_fast._direct_scores
+    products = []
+
+    def capture(query, bank, count):
+        result = direct(query, bank, count)
+        products.append(result)
+        return result
+
+    monkeypatch.setattr(qsa_fast, "_direct_scores", capture)
+    return products
+
+
 @pytest.mark.parametrize("rows,past", [(2, 3070), (3, 8191), (4, 32764)])
-def test_direct_verify_masks_match_causal_selection(monkeypatch, rows, past):
+def test_direct_verify_masks_match_causal_selection(direct_products, rows, past):
     rng = np.random.default_rng(126)
     blocks = (past + rows) // RATIO
     q = mx.array(rng.standard_normal((1, 4, rows, HEAD_DIM)).astype(np.float16))
     k = mx.array(rng.standard_normal((1, blocks + 1, HEAD_DIM)).astype(np.float16))
-    monkeypatch.setattr(qsa_fast, "is_m1_ultra", lambda: True)
     actual = qsa_fast.decode_block_selection_scores_masks(
         q,
         k,
@@ -1204,26 +1235,28 @@ def test_direct_verify_masks_match_causal_selection(monkeypatch, rows, past):
         compress_ratio=RATIO,
         block_topk=TOPK,
     )
+    _require_selection(actual)
     expected = []
     for row in range(rows):
         end = past + row + 1
         scores = q[:, :, row : row + 1].astype(mx.float32) @ k[
             :, None, : end // RATIO
         ].astype(mx.float32).swapaxes(-1, -2)
+        got = direct_products[-1][:, :, row : row + 1, : end // RATIO]
+        assert mx.array_equal(got.view(mx.uint32), scores.view(mx.uint32)).item()
         mask = _official_mask(scores, end).reshape(-1)
         expected.append(mx.pad(mask, (0, past + rows - end)))
     assert mx.array_equal(actual, mx.stack(expected)).item()
 
 
 @pytest.mark.parametrize("rows", [1, 2, 3, 4])
-def test_direct_index_scores_match_fp32_product(monkeypatch, rows):
+def test_direct_index_scores_match_fp32_product(direct_products, rows):
     rng = np.random.default_rng(101)
     q = mx.array(rng.standard_normal((1, rows, 4, 128)).astype(np.float16))
     k = mx.array(rng.standard_normal((1, 8193, 128)).astype(np.float16))
-    monkeypatch.setattr(qsa_fast, "is_m1_ultra", lambda: False)
-    expected = qsa_fast._portable_indexer_head_scores(q, k, 128)
-    monkeypatch.setattr(qsa_fast, "is_m1_ultra", lambda: True)
+    expected = q.astype(mx.float32) @ k[:, None].astype(mx.float32).swapaxes(-1, -2)
     actual = qsa_fast._portable_indexer_head_scores(q, k, 128)
+    assert actual is direct_products[-1]
     assert mx.array_equal(actual.view(mx.uint32), expected.view(mx.uint32)).item()
 
 
