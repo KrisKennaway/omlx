@@ -21,7 +21,7 @@ from omlx.patches.glm_moe_dsa.indexer_nax import (
     indexer_scores_nax,
     nax_indexer_available,
 )
-from omlx.patches.m1_ultra import is_m1_ultra
+from omlx.utils.hardware import is_m1_ultra
 
 from . import qsa_nax
 
