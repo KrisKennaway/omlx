@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 from omlx.custom_kernels.sparse_index import fast
+from omlx.patches import m1_qsa_topk
 
 TOPK = 512
 
@@ -23,6 +24,20 @@ def _reference_indices(scores: mx.array) -> mx.array:
 
 def _sorted_sets(indices: mx.array) -> mx.array:
     return mx.sort(indices.astype(mx.int32), axis=-1)
+
+
+@pytest.mark.parametrize("blocks", [8193, 16384, 24575, 65536])
+def test_m1_qsa_prefill_matches_native_order_and_ties(blocks):
+    if not _native_available() or not m1_qsa_topk.is_m1_ultra():
+        pytest.skip("Requires native QSA and M1 Ultra")
+    scores = mx.random.normal((1, 257, blocks), key=mx.random.key(81))
+    scores[:, 0, ::2] = -0.0
+    scores[:, 0, 1::2] = 0.0
+    scores[:, 1, :] = mx.round(scores[:, 1, :])
+    scores[:, 2, 513:] = mx.finfo(mx.float32).min
+    expected = fast.qsa_topk_indices(scores).astype(mx.int32)
+    actual = m1_qsa_topk.select(scores)
+    assert mx.array_equal(actual, expected).item()
 
 
 @pytest.mark.skipif(
