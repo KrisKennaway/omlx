@@ -16,7 +16,7 @@ from collections.abc import Callable
 
 import mlx.core as mx
 
-from omlx.patches import live_rows
+from omlx.patches import live_rows, m1_qsa
 from omlx.patches.glm_moe_dsa.indexer_nax import (
     indexer_scores_nax,
     nax_indexer_available,
@@ -1839,6 +1839,9 @@ def _native_sparse_gqa_attention(
             _NATIVE_QSA_MAIN_DISABLED = True
             return None
         native_blocks = mx.contiguous(selected_blocks.astype(mx.uint32)[:, None])
+        result = m1_qsa.try_sparse(queries, keys, values, native_blocks, q_offset)
+        if result is not None:
+            return result.transpose(0, 2, 1, 3)
         output = fast.sparse_gqa_attention(
             queries,
             keys,

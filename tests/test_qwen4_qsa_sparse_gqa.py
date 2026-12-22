@@ -9,6 +9,7 @@ import pytest
 
 from omlx.custom_kernels.attention import fast
 from omlx.custom_kernels.nax import is_nax_available
+from omlx.patches import m1_qsa
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 
 compat.apply_mlx_vlm_qwen4_exp_compat_patch()
@@ -19,6 +20,33 @@ def _native_available() -> bool:
     return fast.is_native_available() and fast.has_symbol(
         "sparse_gqa_attention"
     )
+
+
+@pytest.mark.skipif(not _native_available(), reason="requires native QSA reference")
+@pytest.mark.parametrize("offset,rows", [(2048, 257), (4095, 513), (32511, 257), (65280, 256)])
+def test_m1_sparse_prefill_bits(offset, rows):
+    if not m1_qsa.is_m1_ultra():
+        pytest.skip("M1 Ultra only")
+
+    def states(length, heads, seed):
+        if length == 32768:
+            x = mx.random.normal((1, heads, length + 1024, 256), key=mx.random.key(seed))
+            return x.astype(mx.float16)[:, :, :length]
+        # Token-major KV storage; prompt lengths exercise all causal tail sizes.
+        x = mx.random.normal((1, length, heads, 256), key=mx.random.key(seed))
+        return x.astype(mx.float16).swapaxes(1, 2)
+
+    q = states(rows, 16, 1)
+    k = states(rows + offset, 2, 2)
+    v = states(rows + offset, 2, 3)
+    scores = mx.random.uniform(shape=(rows, offset // 4), key=mx.random.key(4))
+    ids = mx.sort(mx.argsort(scores)[:, :512], axis=-1)[None, None]
+    ref = fast.sparse_gqa_attention(
+        q, k, v, ids, 1 / 16, offset, key_tile=64, dimension_tile=64
+    )
+    got = m1_qsa.try_sparse(q, k, v, ids, offset)
+    assert got is not None
+    assert mx.array_equal(ref.view(mx.uint16), got.view(mx.uint16)).item()
 
 
 @pytest.mark.parametrize("query_heads", [24, 16])
