@@ -41,6 +41,7 @@ def _module(
     hidden: int = HIDDEN,
     group_size: int = 64,
     dtype=mx.bfloat16,
+    lowrank: int = LOWRANK,
 ):
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
     from mlx_vlm.models.qwen4_exp.language import Qwen4ExpGatedResidual, Qwen4ExpRMSNorm
@@ -48,14 +49,14 @@ def _module(
     width = HC * hidden
     module = Qwen4ExpGatedResidual.__new__(Qwen4ExpGatedResidual)
     nn.Module.__init__(module)
-    module.hc_count, module.hidden_size, module.hc_lowrank = HC, hidden, LOWRANK
+    module.hc_count, module.hidden_size, module.hc_lowrank = HC, hidden, lowrank
     module.hc_norm = Qwen4ExpRMSNorm(width, group_size=hidden, eps=1e-6)
     module.hc_norm.weight = (mx.random.normal((width,)) * 0.05).astype(dtype)
     module.input_mix_weight_down = nn.QuantizedLinear(
-        width, LOWRANK, bias=False, group_size=group_size, bits=bits
+        width, lowrank, bias=False, group_size=group_size, bits=bits
     )
     module.input_mix_weight_up = nn.QuantizedLinear(
-        LOWRANK, width, bias=False, group_size=group_size, bits=bits
+        lowrank, width, bias=False, group_size=group_size, bits=bits
     )
     if use_combine:
         module.block_inject_weight = nn.QuantizedLinear(
@@ -1027,6 +1028,22 @@ def _mlx_path(monkeypatch, module, hyper, write):
         out = hc_fused.prefill_forward(module, hyper, write)
         mx.eval(out)
     return out
+
+
+def test_m1_q8_hyper_connection_uses_up_projection(monkeypatch):
+    if not hc_fused.m1_prefill.is_m1_ultra():
+        pytest.skip("M1 Ultra only")
+    module = _module(8, hidden=2048, dtype=mx.float16, lowrank=256)
+    x = mx.random.normal((1, 1535, 8192), key=mx.random.key(13)).astype(mx.float16)
+    monkeypatch.setattr(hc_fused.m1_prefill, "is_m1_ultra", lambda: False)
+    expected = _mlx_path(monkeypatch, module, x, None)
+    monkeypatch.setattr(hc_fused.m1_prefill, "is_m1_ultra", lambda: True)
+    project = Mock(wraps=hc_fused.m1_prefill.project)
+    monkeypatch.setattr(hc_fused.m1_prefill, "project", project)
+    actual = _mlx_path(monkeypatch, module, x, None)
+    assert project.call_args.args[0] is module.input_mix_weight_up
+    for got, ref in zip(actual, expected):
+        assert mx.array_equal(got.view(mx.uint16), ref.view(mx.uint16)).item()
 
 
 def _spies(monkeypatch):
