@@ -3,7 +3,7 @@
 
 import mlx.core as mx
 
-from .m1_ultra import is_m1_ultra
+from omlx.utils.hardware import is_m1_ultra
 
 MIN_ROWS = 1535
 _SHAPES = {(2048, 8192), (2048, 4096), (4096, 2048), (256, 8192)}
