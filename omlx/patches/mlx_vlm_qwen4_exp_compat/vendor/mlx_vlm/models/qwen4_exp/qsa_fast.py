@@ -1802,11 +1802,12 @@ def _native_sparse_gqa_attention(
     selected_blocks: mx.array,
     *,
     q_offset: int,
+    compress_ratio: int,
 ) -> mx.array | None:
     """Consume Qwen's selected rows directly in the exact native GQA kernel."""
 
     global _NATIVE_QSA_MAIN_DISABLED, _NATIVE_QSA_MAIN_PROVEN
-    if _NATIVE_QSA_MAIN_DISABLED:
+    if _NATIVE_QSA_MAIN_DISABLED or compress_ratio != 4:
         return None
     if (
         queries.ndim != 4
@@ -2160,7 +2161,7 @@ def contiguous_causal_gathered_qsa(
     if num_query_heads % num_key_value_heads:
         raise ValueError("QSA query heads must divide evenly over K/V heads")
 
-    use_native_sparse = _native_sparse_gqa_ready(
+    use_native_sparse = compress_ratio == 4 and _native_sparse_gqa_ready(
         queries, keys[0].shape[1] if quantized_kv else keys.shape[1]
     )
     if query_chunk is None:
@@ -2316,6 +2317,7 @@ def contiguous_causal_gathered_qsa(
                 values,
                 selected_block_rows,
                 q_offset=query_start + start,
+                compress_ratio=ratio,
             )
             if native_output is not None:
                 outputs.append(native_output)
