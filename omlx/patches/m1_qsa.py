@@ -6,7 +6,7 @@ import logging
 
 import mlx.core as mx
 
-from .m1_ultra import is_m1_ultra
+from omlx.utils.hardware import is_m1_ultra
 
 SPLIT_AT = 32768
 _failed = set()
