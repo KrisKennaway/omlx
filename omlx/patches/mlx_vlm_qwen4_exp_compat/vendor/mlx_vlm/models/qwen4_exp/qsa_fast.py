@@ -16,11 +16,13 @@ from collections.abc import Callable
 
 import mlx.core as mx
 
+from omlx.custom_kernels.attention import fast as attention_fast
 from omlx.patches import live_rows
 from omlx.patches.glm_moe_dsa.indexer_nax import (
     indexer_scores_nax,
     nax_indexer_available,
 )
+from omlx.patches.m1_ultra import is_m1_ultra
 
 from . import qsa_nax
 
@@ -1918,6 +1920,117 @@ def _nax_sparse_gqa_attention(
         return None
 
 
+_INDEXED_PARTIALS = r"""
+    const uint lane = thread_index_in_simdgroup;
+    const uint h = thread_position_in_grid.x / 32;
+    const uint b = thread_position_in_grid.y;
+    // Native decode on g13d splits 2048-2051 keys into 32 contiguous chunks.
+    const uint n = idx_shape[1], span = (n + 31) / 32;
+    const uint end = min(n, (b + 1) * span);
+    const uint c = lane * 8, slot = h * 32 + b;
+    const device half* kp = k + (h / 8) * k_strides[1] + c * k_strides[3];
+    const device half* vp = v + (h / 8) * v_strides[1] + c * v_strides[3];
+    float query[8], acc[8] = {0};
+    for (uint j = 0; j < 8; ++j) {
+        query[j] = float(q[h * q_strides[1] + (c + j) * q_strides[3]]) * 0.0625f;
+    }
+    float peak = -FLT_MAX, mass = 0.f;
+    uint i = b * span;
+    for (; i + 4 <= end; i += 4) {
+        float dots[4];
+        #pragma unroll
+        for (uint t = 0; t < 4; ++t) {
+            const device half* key = kp + idx[i + t] * k_strides[2];
+            float d = 0.f;
+            for (uint j = 0; j < 8; ++j) d += query[j] * float(key[j * k_strides[3]]);
+            dots[t] = simd_sum(d);
+        }
+        float m = max(max(dots[0], dots[1]), max(dots[2], dots[3]));
+        if (m > peak) {
+            float rescale = fast::exp(peak - m);
+            mass *= rescale;
+            for (uint j = 0; j < 8; ++j) acc[j] *= rescale;
+            peak = m;
+        }
+        #pragma unroll
+        for (uint t = 0; t < 4; ++t) {
+            const device half* val = vp + idx[i + t] * v_strides[2];
+            float w = fast::exp(dots[t] - peak);
+            mass += w;
+            for (uint j = 0; j < 8; ++j) acc[j] += w * float(val[j * v_strides[3]]);
+        }
+    }
+    // A partial tile uses the native per-key update rather than a padded tile.
+    for (; i < end; ++i) {
+        const device half* key = kp + idx[i] * k_strides[2];
+        const device half* val = vp + idx[i] * v_strides[2];
+        float d = 0.f;
+        for (uint j = 0; j < 8; ++j) d += query[j] * float(key[j * k_strides[3]]);
+        d = simd_sum(d);
+        float m = max(d, peak), rescale = fast::exp(peak - m), w = fast::exp(d - m);
+        peak = m;
+        mass = mass * rescale + w;
+        for (uint j = 0; j < 8; ++j) {
+            acc[j] = acc[j] * rescale + w * float(val[j * v_strides[3]]);
+        }
+    }
+    if (lane == 0) {
+        maxima[slot] = peak;
+        sums[slot] = mass;
+    }
+    for (uint j = 0; j < 8; ++j) parts[slot * 256 + c + j] = acc[j];
+"""
+
+_INDEXED_REDUCE = r"""
+    uint d = thread_position_in_grid.x / 32;
+    uint lane = thread_index_in_simdgroup;
+    uint slot = (d / 256) * 32 + lane;
+    float m = maxima[slot];
+    float w = fast::exp(m - simd_max(m));
+    float den = simd_sum(w * sums[slot]);
+    float num = simd_sum(w * parts[slot * 256 + d % 256]);
+    if (lane == 0) out[d] = half(den == 0.f ? num : num / den);
+"""
+
+
+@functools.cache
+def _indexed_kernels():
+    buffers = ["parts", "maxima", "sums"]
+    return (
+        mx.fast.metal_kernel(
+            name="omlx_qsa_indexed_partials",
+            input_names=["q", "k", "v", "idx"],
+            output_names=buffers,
+            source=_INDEXED_PARTIALS,
+            ensure_row_contiguous=False,
+        ),
+        mx.fast.metal_kernel(
+            name="omlx_qsa_indexed_reduce",
+            input_names=buffers,
+            output_names=["out"],
+            source=_INDEXED_REDUCE,
+        ),
+    )
+
+
+def _indexed_attention(queries, keys, values, indices):
+    first, last = _indexed_kernels()
+    partials = first(
+        inputs=[queries, keys, values, mx.contiguous(indices)],
+        grid=(512, 32, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(512, 256), (512,), (512,)],
+        output_dtypes=[mx.float32] * 3,
+    )
+    return last(
+        inputs=partials,
+        grid=(4096 * 32, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[queries.shape],
+        output_dtypes=[mx.float16],
+    )[0]
+
+
 def _decode_qsa_sdpa(
     queries: mx.array,
     keys: mx.array,
@@ -2074,6 +2187,19 @@ def contiguous_causal_gathered_qsa_decode(
         if complete_key_len < key_tokens:
             tail = mx.arange(complete_key_len, key_tokens, dtype=mx.int32)[None]
             selected_tokens = mx.concatenate((selected_tokens, tail), axis=-1)
+
+    if (
+        not quantized_kv
+        and (num_query_heads, num_key_value_heads, head_dim) == (16, 2, 256)
+        and (token_budget, compress_ratio) == (2048, 4)
+        and 32768 <= key_tokens <= 1048576
+        and queries.dtype == mx.float16
+        and is_m1_ultra()
+        and attention_fast.has_symbol("sdpa_decode_supported")
+        and attention_fast._ext.sdpa_decode_supported(queries, keys, values)
+    ):
+        output = _indexed_attention(queries, keys, values, selected_tokens)
+        return output.transpose(0, 2, 1, 3)
 
     selected_keys = _gather_qsa_kv(
         keys, selected_tokens, quantized_kv, kv_group_size, kv_bits, queries.dtype
