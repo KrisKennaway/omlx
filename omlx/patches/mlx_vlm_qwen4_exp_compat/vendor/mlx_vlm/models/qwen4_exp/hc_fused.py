@@ -34,7 +34,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx_vlm.speculative.ops.linear import _target_verify_linear
 
-from omlx.patches import live_rows
+from omlx.patches import live_rows, m1_prefill
 from omlx.patches.module_cache import cached_per_module, stacked_weights
 
 from . import hc_prefill_nax
@@ -1329,7 +1329,11 @@ def prefill_forward(module, hyper_input, write=None, nax=True):
             hyper_input = written.reshape(hyper_input.shape)
         normed = normed.reshape(hyper_input.shape)
         mix = _act(hc)(module.input_mix_weight_down(normed))
-        up = module.input_mix_weight_up(mix)
+        up = None
+        if type(module.input_mix_weight_up) is nn.QuantizedLinear:
+            up = m1_prefill.project(module.input_mix_weight_up, mix)
+        if up is None:
+            up = module.input_mix_weight_up(mix)
         if inject is None or width % (256 * _pack_factor(inject.bits)):
             # Each of the 256 threads dots whole packs of the inject row.
             mixed = _tail(hc, hidden)(up, normed)

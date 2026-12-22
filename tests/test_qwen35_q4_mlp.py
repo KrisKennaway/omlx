@@ -7,6 +7,25 @@ import mlx.core as mx
 import mlx.nn as nn
 import pytest
 
+from omlx.patches import m1_prefill
+
+
+@pytest.mark.parametrize("rows,width,features", [
+    (1535, 2048, 8192),
+    (1665, 2048, 4096),
+    (2048, 4096, 2048),
+    (2559, 256, 8192),
+])
+def test_m1_short_q8_prefill_matches_quantized_linear(rows, width, features):
+    if not m1_prefill.is_m1_ultra():
+        pytest.skip("M1 Ultra only")
+    layer = nn.QuantizedLinear(width, features, bias=False, group_size=64, bits=8)
+    layer.scales = layer.scales.astype(mx.float16)
+    layer.biases = layer.biases.astype(mx.float16)
+    x = mx.random.normal((1, rows, width), key=mx.random.key(73)).astype(mx.float16)
+    result = m1_prefill.project(layer, x)
+    assert mx.array_equal(result.view(mx.uint16), layer(x).view(mx.uint16)).item()
+
 
 def _require_q4_kernel():
     from omlx.custom_kernels.quant_matmul import fast

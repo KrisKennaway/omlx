@@ -21,6 +21,7 @@ from mlx_lm.models.activations import swiglu
 
 from omlx.custom_kernels.nax import is_nax_available
 
+from . import m1_prefill
 from .mlx_vlm_muse_glimmer_compat import is_applied as muse_glimmer_compat_applied
 from .qwen35_packed_linear import PackedLinear
 
@@ -484,6 +485,9 @@ class _VLMQuantizedPrefillLinear(nn.QuantizedLinear):
             routed = _try_backend(self, x)
             if routed is not None:
                 return routed
+        dense = m1_prefill.project(self, x)
+        if dense is not None:
+            return dense
         return super().__call__(x)
 
 
