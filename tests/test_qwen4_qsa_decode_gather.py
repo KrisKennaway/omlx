@@ -305,6 +305,28 @@ def test_qwen4_decode_gather_eligibility_fails_closed_for_general_paths():
     )
 
 
+@pytest.mark.parametrize("tail", range(4))
+def test_indexed_attention_matches_native_gather_with_reserved_cache(tail):
+    from omlx.custom_kernels.attention import fast
+
+    if not qsa_fast.is_m1_ultra() or not fast.has_symbol("sdpa_decode_supported"):
+        pytest.skip("Requires M1 Ultra native decode attention")
+    n = 32768 + tail
+    q = mx.random.normal((1, 16, 1, 256), key=mx.random.key(41)).astype(mx.float16)
+    k, v = [
+        mx.random.normal((1, 2, n + 256, 256), key=mx.random.key(seed))
+        .astype(mx.float16)[:, :, :n]
+        for seed in (42, 43)
+    ]
+    blocks = mx.arange(512)[:, None] * 64 + mx.arange(4)
+    ids = mx.concatenate([blocks.reshape(-1), mx.arange(32768, n)])[None]
+    expected = qsa_fast._decode_qsa_sdpa(
+        q, mx.take(k, ids[0], axis=2), mx.take(v, ids[0], axis=2), 0.0625
+    )
+    actual = qsa_fast._indexed_attention(q, k, v, ids)
+    assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item()
+
+
 @pytest.mark.parametrize("key_tokens", [4097, 32769])
 def test_qwen4_decode_gather_stays_budget_bounded_at_long_cache(
     monkeypatch,
