@@ -21,6 +21,7 @@ from omlx.patches.glm_moe_dsa.indexer_nax import (
     indexer_scores_nax,
     nax_indexer_available,
 )
+from omlx.patches.m1_ultra import is_m1_ultra
 
 from . import qsa_nax
 
@@ -737,6 +738,21 @@ def decode_block_selection_scores_masks(
         return None
     if not _fused_score_select_exact(index_queries.dtype, heads, head_dim):
         return None
+    if (
+        2 <= rows <= 4
+        and need_blocks <= 8192
+        and (heads, head_dim, compress_ratio, block_topk) == (4, 128, 4, 512)
+        and index_queries.dtype == mx.float16
+        and is_m1_ultra()
+    ):
+        scores = _direct_scores(index_queries, pooled_keys[:, :need_blocks], rows)
+        return decode_block_selection_masks_rows(
+            scores,
+            head_dim=head_dim,
+            past_len=past_len,
+            compress_ratio=compress_ratio,
+            block_topk=block_topk,
+        )
     signature = (
         "scores_mask_rows",
         index_queries.dtype,
@@ -1596,6 +1612,73 @@ def _gather_kv_rows_token_major(kv: mx.array, indices: mx.array) -> mx.array:
     return gathered.transpose(*axes)
 
 
+_DIRECT_INDEX_SCORES = r"""
+    const uint lane = thread_index_in_simdgroup;
+    // The SIMD matrix layout assigns two adjacent columns to each lane.
+    const uint r = (lane / 16) * 4 + (lane % 8) / 2;
+    const uint c = ((lane / 8) % 2) * 4 + (lane % 2) * 2;
+    const uint base = threadgroup_position_in_grid.x * 16;
+    const uint n = bank_shape[1];
+    constexpr uint groups = (ROWS + 1) / 2;
+    simdgroup_float8x8 sums[groups][2];
+    for (uint g = 0; g < groups; ++g) {
+        for (uint p = 0; p < 2; ++p) {
+            sums[g][p] = make_filled_simdgroup_matrix<float, 8, 8>(0.f);
+        }
+    }
+    #pragma clang loop unroll_count(4)
+    for (uint d = 0; d < 128; d += 8) {
+        simdgroup_float8x8 a[groups];
+        for (uint g = 0; g < groups; ++g) {
+            const uint row = min(g * 8 + r, uint(ROWS * 4 - 1));
+            a[g].thread_elements()[0] = float(query[row * 128 + d + c]);
+            a[g].thread_elements()[1] = float(query[row * 128 + d + c + 1]);
+        }
+        for (uint p = 0; p < 2; ++p) {
+            simdgroup_float8x8 b;
+            const uint i = base + p * 8 + c;
+            b.thread_elements()[0] = float(bank[min(i, n - 1) * 128 + d + r]);
+            b.thread_elements()[1] = float(bank[min(i + 1, n - 1) * 128 + d + r]);
+            for (uint g = 0; g < groups; ++g) {
+                simdgroup_multiply_accumulate(sums[g][p], a[g], b, sums[g][p]);
+            }
+        }
+    }
+    for (uint g = 0; g < groups; ++g) {
+        const uint row = g * 8 + r;
+        if (row >= ROWS * 4) continue;
+        for (uint p = 0; p < 2; ++p) {
+            const uint i = base + p * 8 + c;
+            if (i < n) out[row * n + i] = sums[g][p].thread_elements()[0];
+            if (i + 1 < n) out[row * n + i + 1] = sums[g][p].thread_elements()[1];
+        }
+    }
+"""
+
+
+@functools.cache
+def _direct_score_kernel():
+    return mx.fast.metal_kernel(
+        name="omlx_qsa_direct_index_scores",
+        input_names=["query", "bank"],
+        output_names=["out"],
+        source=_DIRECT_INDEX_SCORES,
+    )
+
+
+def _direct_scores(queries, pooled_keys, rows):
+    # Each vector is independent, so the output keeps either [H,T] or [T,H].
+    blocks = pooled_keys.shape[1]
+    return _direct_score_kernel()(
+        inputs=[queries, pooled_keys],
+        template=[("ROWS", rows)],
+        grid=(((blocks + 15) // 16) * 32, 1, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(*queries.shape[:-1], blocks)],
+        output_dtypes=[mx.float32],
+    )[0]
+
+
 def _portable_indexer_head_scores(
     queries: mx.array,
     pooled_keys: mx.array,
@@ -1604,6 +1687,17 @@ def _portable_indexer_head_scores(
     """FP32 query-head/block products ``[B, T, H, blocks]``."""
 
     batch, query_tokens, query_heads, _ = queries.shape
+    blocks = pooled_keys.shape[1]
+    if (
+        1 <= query_tokens <= 4
+        and 8192 < blocks <= 262144
+        and head_dim == 128
+        and queries.shape == (1, query_tokens, 4, 128)
+        and pooled_keys.shape == (1, blocks, 128)
+        and queries.dtype == pooled_keys.dtype == mx.float16
+        and is_m1_ultra()
+    ):
+        return _direct_scores(queries, pooled_keys, query_tokens)
     # Flatten the query-token and index-head axes so MLX emits one FP32 GEMM
     # for the chunk instead of a broadcasted batch of tiny matmuls.  Each
     # output dot product and the following head reduction are unchanged.
