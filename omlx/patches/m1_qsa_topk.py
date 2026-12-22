@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Chronological FP32 top-512 for long Qwen4 index rows on M1 Ultra."""
 
+import logging
 from functools import cache
 
 import mlx.core as mx
 
 from .m1_ultra import is_m1_ultra
+
+_proven = False
+_failed = False
 
 _HEADER = r"""
 inline uint ordered_score(float score) {
@@ -109,13 +113,23 @@ def _kernel():
 
 def select(scores: mx.array) -> mx.array | None:
     """Select from validated batch-one QSA scores with a 512-block budget."""
+    global _proven, _failed
     _, rows, blocks = scores.shape
-    if rows < 256 or not 8192 < blocks <= 65536 or not is_m1_ultra():
+    if _failed or rows < 256 or not 8192 < blocks <= 65536 or not is_m1_ultra():
         return None
-    return _kernel()(
-        inputs=[scores],
-        grid=(256, rows, 1),
-        threadgroup=(256, 1, 1),
-        output_shapes=[(1, rows, 512)],
-        output_dtypes=[mx.int32],
-    )[0]
+    try:
+        indices = _kernel()(
+            inputs=[scores],
+            grid=(256, rows, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(1, rows, 512)],
+            output_dtypes=[mx.int32],
+        )[0]
+        if not _proven:
+            mx.eval(indices)
+            _proven = True
+        return indices
+    except RuntimeError as error:
+        _failed = True
+        logging.getLogger(__name__).warning("M1 Ultra QSA top-k failed: %s", error)
+        return None

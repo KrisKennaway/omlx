@@ -288,6 +288,50 @@ def _topk_rows(rows):
     return qsa_fast._native_topk_indices(mx.zeros((1, rows, 4096), dtype=mx.float32), 512)
 
 
+def test_m1_topk_dispatch_limits(monkeypatch, fake_native_topk):
+    module = qsa_fast.m1_qsa_topk
+    monkeypatch.setattr(module, "is_m1_ultra", lambda: True)
+    monkeypatch.setattr(module, "_failed", False)
+    monkeypatch.setattr(module, "_proven", False)
+
+    def kernel(**kwargs):
+        return [mx.ones(kwargs["output_shapes"][0], dtype=mx.int32)]
+
+    monkeypatch.setattr(module, "_kernel", lambda: kernel)
+    for rows, blocks, expected in (
+        (255, 8193, 0),
+        (256, 8192, 0),
+        (256, 8193, 1),
+        (256, 65536, 1),
+        (256, 65537, 0),
+    ):
+        scores = mx.zeros((1, rows, blocks))
+        indices = qsa_fast._native_topk_indices(scores, 512)
+        assert mx.all(indices == expected).item()
+
+
+def test_m1_topk_first_eval_failure_keeps_native(monkeypatch, fake_native_topk):
+    module = qsa_fast.m1_qsa_topk
+    monkeypatch.setattr(module, "is_m1_ultra", lambda: True)
+    monkeypatch.setattr(module, "_failed", False)
+    monkeypatch.setattr(module, "_proven", False)
+    monkeypatch.setattr(qsa_fast, "_NATIVE_QSA_TOPK_PROVEN", False)
+    assert mx.all(_topk_rows(256) == 0).item()
+    invalid = mx.ones((1, 256, 512), dtype=mx.int32)
+    monkeypatch.setattr(module, "_kernel", lambda: lambda **kw: [invalid])
+    evaluate = mx.eval
+
+    def reject_first_use(value):
+        if value is invalid:
+            raise RuntimeError("pipeline compilation failed")
+        return evaluate(value)
+
+    monkeypatch.setattr(mx, "eval", reject_first_use)
+    scores = mx.zeros((1, 256, 8193))
+    assert mx.all(qsa_fast._native_topk_indices(scores, 512) == 0).item()
+    assert mx.all(_topk_rows(256) == 0).item()
+
+
 @pytest.mark.parametrize("rows", [1, 4])
 def test_native_topk_yields_to_argpartition_for_decode_rows(fake_native_topk, rows):
     assert _topk_rows(rows) is None
