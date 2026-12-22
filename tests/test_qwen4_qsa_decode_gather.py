@@ -1227,6 +1227,41 @@ def test_tiled_gather_preserves_order_and_tail(monkeypatch, blocks, tail, kind):
     assert mx.array_equal(actual, _official_gathered_tokens(scores, key_len)).item()
 
 
+def test_tiled_gather_full_shortlist(monkeypatch):
+    monkeypatch.setattr(qsa_fast, "is_m1_ultra", lambda: True)
+    blocks = 262144
+    actual = qsa_fast.decode_block_selection_tokens(
+        mx.zeros((1, 1, 4, blocks)),
+        head_dim=HEAD_DIM,
+        key_tokens=blocks * RATIO + 3,
+        compress_ratio=RATIO,
+        block_topk=TOPK,
+    )
+    expected = mx.arange((blocks - TOPK) * RATIO, blocks * RATIO + 3)[None]
+    assert mx.array_equal(actual, expected).item()
+
+
+def test_tiled_gather_pipeline_failure_returns_to_ops(monkeypatch):
+    monkeypatch.setattr(qsa_fast, "is_m1_ultra", lambda: True)
+    monkeypatch.setattr(qsa_fast, "_DECODE_SELECT_VALIDATED", set())
+    monkeypatch.setattr(qsa_fast, "_DECODE_SELECT_FAILED", {})
+
+    def reject(value):
+        raise RuntimeError("pipeline unavailable")
+
+    monkeypatch.setattr(mx, "eval", reject)
+    assert (
+        qsa_fast.decode_block_selection_tokens(
+            mx.zeros((1, 1, 4, 65536)),
+            head_dim=HEAD_DIM,
+            key_tokens=65536 * RATIO,
+            compress_ratio=RATIO,
+            block_topk=TOPK,
+        )
+        is None
+    )
+
+
 # Batched decode and verify. Every row keeps its completed-block bank across
 # steps (bit-identical to fresh per-row caches), and batched decode steps and
 # verify windows attend only each query's selected K/V (close to the dense

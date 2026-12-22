@@ -734,7 +734,16 @@ def decode_block_selection_tokens(
         and head_scores.dtype == mx.float32
         and is_m1_ultra()
     ):
-        return _tiled_tokens(head_scores, key_tokens % 4)
+        signature = ("tiled_tokens",)
+        if signature not in _DECODE_SELECT_FAILED:
+            try:
+                result = _tiled_tokens(head_scores, key_tokens % 4)
+                if signature not in _DECODE_SELECT_VALIDATED:
+                    mx.eval(result)
+                    _DECODE_SELECT_VALIDATED.add(signature)
+                return result
+            except RuntimeError as error:
+                _DECODE_SELECT_FAILED[signature] = str(error)
     return _decode_block_selection(
         head_scores, head_dim, key_tokens, compress_ratio, block_topk, tokens=True
     )
