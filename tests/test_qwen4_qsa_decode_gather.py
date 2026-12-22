@@ -305,25 +305,64 @@ def test_qwen4_decode_gather_eligibility_fails_closed_for_general_paths():
     )
 
 
-@pytest.mark.parametrize("tail", range(4))
-def test_indexed_attention_matches_native_gather_with_reserved_cache(tail):
-    from omlx.custom_kernels.attention import fast
-
-    if not qsa_fast.is_m1_ultra() or not fast.has_symbol("sdpa_decode_supported"):
-        pytest.skip("Requires M1 Ultra native decode attention")
-    n = 32768 + tail
+def _indexed_decode_inputs(n):
     q = mx.random.normal((1, 16, 1, 256), key=mx.random.key(41)).astype(mx.float16)
     k, v = [
-        mx.random.normal((1, 2, n + 256, 256), key=mx.random.key(seed))
-        .astype(mx.float16)[:, :, :n]
+        mx.random.normal((1, 2, n + 256, 256), key=mx.random.key(seed)).astype(
+            mx.float16
+        )[:, :, :n]
         for seed in (42, 43)
     ]
     blocks = mx.arange(512)[:, None] * 64 + mx.arange(4)
-    ids = mx.concatenate([blocks.reshape(-1), mx.arange(32768, n)])[None]
-    expected = qsa_fast._decode_qsa_sdpa(
-        q, mx.take(k, ids[0], axis=2), mx.take(v, ids[0], axis=2), 0.0625
+    ids = mx.concatenate([blocks.reshape(-1), mx.arange(n - n % 4, n)])
+    scores = mx.zeros((1, 1, 4, n // 4))
+    scores[..., :8192:16] = 1.0
+    args = dict(
+        queries=q,
+        keys=k,
+        values=v,
+        head_scores=scores,
+        index_queries=mx.zeros((1, 1, 4, 128), mx.float16),
+        pooled_index_keys=mx.zeros((1, n // 4, 128), mx.float16),
+        num_query_heads=16,
+        num_key_value_heads=2,
+        head_dim=256,
+        indexer_head_dim=128,
+        compress_ratio=4,
+        token_budget=2048,
     )
-    actual = qsa_fast._indexed_attention(q, k, v, ids)
+    return args, (q, mx.take(k, ids, axis=2), mx.take(v, ids, axis=2))
+
+
+@pytest.mark.parametrize("tail", range(4))
+def test_indexed_attention_matches_native_gather_with_reserved_cache(monkeypatch, tail):
+    if not qsa_fast.is_m1_ultra() or not attn_fast.has_symbol("sdpa_decode_supported"):
+        pytest.skip("Requires M1 Ultra native decode attention")
+    args, gathered = _indexed_decode_inputs(32772 + tail)
+    assert attn_fast._ext.sdpa_decode_supported(*gathered)
+    expected = attn_fast.sdpa_decode(*gathered, 0.0625, causal=False).transpose(
+        0, 2, 1, 3
+    )
+    monkeypatch.setattr(
+        qsa_fast, "_gather_qsa_kv", lambda *a: pytest.fail("unexpected gather")
+    )
+    actual = qsa_fast.contiguous_causal_gathered_qsa_decode(**args)
+    assert actual.shape == expected.shape
+    assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item()
+
+
+def test_indexed_attention_stale_probe_uses_gathered_mlx(monkeypatch):
+    def stale(*args):
+        raise TypeError("incompatible signature")
+
+    monkeypatch.setattr(qsa_fast, "is_m1_ultra", lambda: True)
+    monkeypatch.setattr(attn_fast, "NATIVE_AVAILABLE", True)
+    monkeypatch.setattr(attn_fast, "_ext", SimpleNamespace(sdpa_decode_supported=stale))
+    args, gathered = _indexed_decode_inputs(32768)
+    expected = mx.fast.scaled_dot_product_attention(*gathered, scale=0.0625).transpose(
+        0, 2, 1, 3
+    )
+    actual = qsa_fast.contiguous_causal_gathered_qsa_decode(**args)
     assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item()
 
 

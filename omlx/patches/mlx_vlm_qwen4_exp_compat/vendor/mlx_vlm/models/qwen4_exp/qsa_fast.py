@@ -2372,6 +2372,18 @@ def _indexed_attention(queries, keys, values, indices):
     )[0]
 
 
+def _native_decode_supported(queries, keys, values):
+    if not attention_fast.NATIVE_AVAILABLE or not attention_fast.has_symbol(
+        "sdpa_decode_supported"
+    ):
+        return False
+    try:
+        return bool(attention_fast._ext.sdpa_decode_supported(queries, keys, values))
+    except (TypeError, ValueError, RuntimeError):
+        # Older extensions may export the probe with an incompatible ABI.
+        return False
+
+
 def _decode_qsa_sdpa(
     queries: mx.array,
     keys: mx.array,
@@ -2389,16 +2401,8 @@ def _decode_qsa_sdpa(
     """
 
     try:
-        from omlx.custom_kernels.attention import fast
-
-        extension = getattr(fast, "_ext", None)
-        supported = getattr(extension, "sdpa_decode_supported", None)
-        if (
-            bool(getattr(fast, "NATIVE_AVAILABLE", False))
-            and supported is not None
-            and bool(supported(queries, keys, values))
-        ):
-            return fast.sdpa_decode(
+        if _native_decode_supported(queries, keys, values):
+            return attention_fast.sdpa_decode(
                 queries,
                 keys,
                 values,
@@ -2536,8 +2540,7 @@ def contiguous_causal_gathered_qsa_decode(
         and 32768 <= key_tokens <= 1048576
         and queries.dtype == mx.float16
         and is_m1_ultra()
-        and attention_fast.has_symbol("sdpa_decode_supported")
-        and attention_fast._ext.sdpa_decode_supported(queries, keys, values)
+        and _native_decode_supported(queries, keys, values)
     ):
         output = _indexed_attention(queries, keys, values, selected_tokens)
         return output.transpose(0, 2, 1, 3)
