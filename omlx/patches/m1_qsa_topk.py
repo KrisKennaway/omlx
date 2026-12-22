@@ -6,7 +6,7 @@ from functools import cache
 
 import mlx.core as mx
 
-from .m1_ultra import is_m1_ultra
+from omlx.utils.hardware import is_m1_ultra
 
 _proven = False
 _failed = False
