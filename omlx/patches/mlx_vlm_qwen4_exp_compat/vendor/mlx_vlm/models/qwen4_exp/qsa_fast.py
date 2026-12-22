@@ -21,6 +21,7 @@ from omlx.patches.glm_moe_dsa.indexer_nax import (
     indexer_scores_nax,
     nax_indexer_available,
 )
+from omlx.patches.m1_ultra import is_m1_ultra
 
 from . import qsa_nax
 
@@ -508,6 +509,208 @@ def decode_block_selection_mask(
     )
 
 
+_TILE_HEADER = _DECODE_SELECT_HEADER + r"""
+// Saturation widens the shortlist. Only the full FP32 key decides membership.
+inline uint coarse(uint key) {
+    return uint(clamp(int(key >> 20) - 888, 0, 255));
+}
+"""
+
+_TILE_SCAN = r"""
+    const uint tid = thread_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    threadgroup uint sums[8];
+    auto before = [&](uint count) {
+        uint pos = simd_prefix_exclusive_sum(count);
+        if (lane == 31) sums[sg] = pos + count;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = 0; i < sg; ++i) pos += sums[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        return pos;
+    };
+"""
+
+_TILE_COUNT = _TILE_SCAN + r"""
+    const uint tile = threadgroup_position_in_grid.x;
+    const uint n = scores_shape[3];
+    threadgroup atomic_uint bins[256];
+    atomic_store_explicit(&bins[tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint end = min(n, (tile + 1) * 1024);
+    for (uint i = tile * 1024 + tid; i < end; i += 256) {
+        uint k = qsa_order_key(qsa_decode_block_score(scores, n, i, 4, divisor[0]));
+        keys[i] = k;
+        atomic_fetch_add_explicit(&bins[coarse(k)], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint count = atomic_load_explicit(&bins[255 - tid], memory_order_relaxed);
+    hist[tile * 256 + tid] = before(count) + count;
+"""
+
+_TILE_OFFSETS = _TILE_SCAN + r"""
+    const uint tiles = hist_shape[0];
+    threadgroup uint totals[256];
+    threadgroup uint digit;
+    uint count = 0;
+    for (uint t = 0; t < tiles; ++t) count += hist[t * 256 + tid];
+    totals[tid] = count;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (count >= 512 && (tid == 0 || totals[tid - 1] < 512)) digit = tid;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint kept = tid < tiles ? hist[tid * 256 + digit] : 0;
+    uint offset = before(kept);
+    if (tid < tiles) meta[tid] = offset;
+    if (tid == 255) {
+        meta[tiles] = offset + kept;
+        meta[tiles + 1] = 255 - digit;
+    }
+"""
+
+_TILE_COMPACT = _TILE_SCAN + r"""
+    const uint tile = threadgroup_position_in_grid.x;
+    const uint cutoff = meta[meta_shape[0] - 1];
+    const uint start = tile * 1024 + tid * 4;
+    uint bits = 0;
+    for (uint j = 0; j < 4; ++j) {
+        if (start + j < keys_shape[0] && coarse(keys[start + j]) >= cutoff) {
+            bits |= 1u << j;
+        }
+    }
+    uint pos = meta[tile] + before(popcount(bits));
+    while (bits) {
+        uint i = start + ctz(bits);
+        pairs[2 * pos] = keys[i];
+        pairs[2 * pos + 1] = i;
+        ++pos;
+        bits &= bits - 1;
+    }
+"""
+
+_TILE_FINISH = _TILE_SCAN + r"""
+    const uint n = meta[meta_shape[0] - 2];
+    threadgroup atomic_uint bins[256];
+    threadgroup uint prefix, greater, equal;
+    if (tid == 0) {
+        prefix = 0;
+        greater = 0;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        atomic_store_explicit(&bins[tid], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint p = prefix, skip = greater;
+        uint mask = shift == 24 ? 0u : 0xffffffffu << (shift + 8);
+        for (uint i = tid; i < n; i += 256) {
+            uint k = pairs[2 * i];
+            if ((k & mask) == p) {
+                atomic_fetch_add_explicit(
+                    &bins[(k >> shift) & 255], 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint count = atomic_load_explicit(&bins[255 - tid], memory_order_relaxed);
+        uint start = skip + before(count);
+        if (start < 512 && start + count >= 512) {
+            prefix = p | ((255 - tid) << shift);
+            greater = start;
+            equal = count;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Stable ascending argpartition keeps the last indices at a cutoff tie.
+    uint discard = greater + equal - 512;
+    uint span = ((n + 255) / 256) * 32;
+    uint begin = span * sg, end = min(n, begin + span);
+    uint ng = 0, ne = 0;
+    for (uint i = begin + lane; i < end; i += 32) {
+        uint k = pairs[2 * i];
+        ng += uint(k > prefix);
+        ne += uint(k == prefix);
+    }
+    uint g = simd_sum(ng), e = simd_sum(ne);
+    threadgroup uint ties[8];
+    if (lane == 0) {
+        sums[sg] = g;
+        ties[sg] = e;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    g = 0;
+    e = 0;
+    for (uint i = 0; i < sg; ++i) {
+        g += sums[i];
+        e += ties[i];
+    }
+    for (uint base = begin; base < end; base += 32) {
+        uint i = base + lane;
+        uint k = i < n ? pairs[2 * i] : 0;
+        uint gt = uint(k > prefix), eq = uint(k == prefix);
+        uint rank_g = g + simd_prefix_exclusive_sum(gt);
+        uint rank_e = e + simd_prefix_exclusive_sum(eq);
+        if (i < n && (gt || (eq && rank_e >= discard))) {
+            uint rank = rank_g + max(rank_e, discard) - discard;
+            uint token = pairs[2 * i + 1] * 4;
+            for (uint j = 0; j < 4; ++j) out[rank * 4 + j] = token + j;
+        }
+        g += simd_sum(gt);
+        e += simd_sum(eq);
+    }
+    if (tid < uint(tail[0])) out[2048 + tid] = 4 * pairs_shape[0] + tid;
+"""
+
+
+@functools.cache
+def _tile_kernels():
+    def build(name, inputs, outputs, source):
+        return mx.fast.metal_kernel(
+            name=f"omlx_qsa_tile_{name}",
+            input_names=inputs,
+            output_names=outputs,
+            header=_TILE_HEADER,
+            source=source,
+        )
+
+    return (
+        build("count", ["scores", "divisor"], ["keys", "hist"], _TILE_COUNT),
+        build("offsets", ["hist"], ["meta"], _TILE_OFFSETS),
+        build("compact", ["keys", "meta"], ["pairs"], _TILE_COMPACT),
+        build("finish", ["pairs", "meta", "tail"], ["out"], _TILE_FINISH),
+    )
+
+
+def _tiled_tokens(scores, tail):
+    n = scores.shape[-1]
+    tiles = (n + 1023) // 1024
+    count, offsets, compact, finish = _tile_kernels()
+    many = dict(grid=(256 * tiles, 1, 1), threadgroup=(256, 1, 1))
+    single = dict(grid=(256, 1, 1), threadgroup=(256, 1, 1))
+    keys, hist = count(
+        inputs=[scores, _select_divisor(128)],
+        output_shapes=[(n,), (tiles, 256)],
+        output_dtypes=[mx.uint32, mx.uint32],
+        **many,
+    )
+    meta = offsets(
+        inputs=[hist],
+        output_shapes=[(tiles + 2,)],
+        output_dtypes=[mx.uint32],
+        **single,
+    )[0]
+    pairs = compact(
+        inputs=[keys, meta],
+        output_shapes=[(n, 2)],
+        output_dtypes=[mx.uint32],
+        **many,
+    )[0]
+    return finish(
+        inputs=[pairs, meta, _select_tail(tail)],
+        output_shapes=[(1, 2048 + tail)],
+        output_dtypes=[mx.int32],
+        **single,
+    )[0]
+
+
 def decode_block_selection_tokens(
     head_scores: mx.array,
     *,
@@ -521,6 +724,17 @@ def decode_block_selection_tokens(
     argpartition, with ``head_scores`` ``[1, 1, heads, blocks]`` scored as in
     :func:`decode_block_selection_mask`."""
 
+    # M1 Ultra cannot launch the 1024-thread selector past eight keys per lane.
+    # One 256-thread scan covers at most 256 tiles of 1024 blocks each.
+    if (
+        not _DECODE_SELECT_DISABLED
+        and (head_dim, compress_ratio, block_topk) == (128, 4, 512)
+        and 8192 < key_tokens // 4 <= 262144
+        and head_scores.shape == (1, 1, 4, key_tokens // 4)
+        and head_scores.dtype == mx.float32
+        and is_m1_ultra()
+    ):
+        return _tiled_tokens(head_scores, key_tokens % 4)
     return _decode_block_selection(
         head_scores, head_dim, key_tokens, compress_ratio, block_topk, tokens=True
     )
