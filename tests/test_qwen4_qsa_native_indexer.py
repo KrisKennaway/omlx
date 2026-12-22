@@ -325,6 +325,7 @@ def _attention_rows(rows):
         kv,
         mx.zeros((1, rows, 512), dtype=mx.int32),
         q_offset=0,
+        compress_ratio=4,
     )
 
 

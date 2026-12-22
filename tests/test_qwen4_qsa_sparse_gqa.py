@@ -23,30 +23,81 @@ def _native_available() -> bool:
 
 
 @pytest.mark.skipif(not _native_available(), reason="requires native QSA reference")
-@pytest.mark.parametrize("offset,rows", [(2048, 257), (4095, 513), (32511, 257), (65280, 256)])
-def test_m1_sparse_prefill_bits(offset, rows):
+@pytest.mark.parametrize(
+    "offset,rows", [(2048, 257), (4095, 513), (32511, 257), (65280, 256)]
+)
+def test_m1_sparse_prefill_bits(monkeypatch, offset, rows):
     if not m1_qsa.is_m1_ultra():
         pytest.skip("M1 Ultra only")
 
     def states(length, heads, seed):
         if length == 32768:
-            x = mx.random.normal((1, heads, length + 1024, 256), key=mx.random.key(seed))
+            x = mx.random.normal(
+                (1, heads, length + 1024, 256), key=mx.random.key(seed)
+            )
             return x.astype(mx.float16)[:, :, :length]
         # Token-major KV storage; prompt lengths exercise all causal tail sizes.
         x = mx.random.normal((1, length, heads, 256), key=mx.random.key(seed))
         return x.astype(mx.float16).swapaxes(1, 2)
 
-    q = states(rows, 16, 1)
+    q = states(rows + 1, 16, 1)[:, :, 1:]
     k = states(rows + offset, 2, 2)
     v = states(rows + offset, 2, 3)
-    scores = mx.random.uniform(shape=(rows, offset // 4), key=mx.random.key(4))
-    ids = mx.sort(mx.argsort(scores)[:, :512], axis=-1)[None, None]
+    ids = mx.array(_selections(np.random.default_rng(4), rows, offset)).astype(
+        mx.uint32
+    )[None]
     ref = fast.sparse_gqa_attention(
-        q, k, v, ids, 1 / 16, offset, key_tile=64, dimension_tile=64
+        q, k, v, ids[:, None], 1 / 16, offset, key_tile=64, dimension_tile=64
     )
-    got = m1_qsa.try_sparse(q, k, v, ids, offset)
-    assert got is not None
-    assert mx.array_equal(ref.view(mx.uint16), got.view(mx.uint16)).item()
+    monkeypatch.setattr(qsa_fast, "_NATIVE_QSA_MAIN_DISABLED", False)
+    monkeypatch.setattr(
+        fast,
+        "sparse_gqa_attention",
+        lambda *a, **kw: pytest.fail("unexpected native dispatch"),
+    )
+    got = qsa_fast._native_sparse_gqa_attention(
+        q, k, v, ids, q_offset=offset, compress_ratio=4
+    )
+    assert mx.array_equal(
+        ref.transpose(0, 2, 1, 3).view(mx.uint16), got.view(mx.uint16)
+    ).item()
+
+
+def test_m1_sparse_rejects_two_token_blocks(monkeypatch):
+    monkeypatch.setattr(qsa_fast, "_NATIVE_QSA_MAIN_DISABLED", False)
+    monkeypatch.setattr(fast, "is_native_available", lambda: True)
+    monkeypatch.setattr(fast, "has_symbol", lambda name: True)
+    monkeypatch.setattr(
+        fast, "sparse_gqa_attention", lambda *a, **kw: pytest.fail("wrong compression")
+    )
+    q = mx.zeros((1, 16, 256, 256), mx.float16)
+    kv = mx.zeros((1, 2, 2304, 256), mx.float16)
+    ids = mx.broadcast_to(mx.arange(512), (1, 256, 512))
+    assert (
+        qsa_fast._native_sparse_gqa_attention(
+            q, kv, kv, ids, q_offset=2048, compress_ratio=2
+        )
+        is None
+    )
+
+
+def test_m1_sparse_pipeline_failure_is_local(monkeypatch):
+    monkeypatch.setattr(m1_qsa, "is_m1_ultra", lambda: True)
+    monkeypatch.setattr(m1_qsa, "_failed", set())
+    monkeypatch.setattr(m1_qsa, "_proven", set())
+    q = mx.zeros((1, 16, 256, 256), mx.float16)
+    ids = mx.broadcast_to(mx.arange(512), (1, 1, 256, 512))
+
+    def kernel(split):
+        if not split:
+            raise RuntimeError("joint pipeline unavailable")
+        return lambda **kw: [q]
+
+    monkeypatch.setattr(m1_qsa, "_kernel", kernel)
+    small = mx.zeros((1, 2, 2304, 256), mx.float16)
+    large = mx.zeros((1, 2, 32768, 256), mx.float16)
+    assert m1_qsa.try_sparse(q, small, small, ids, 2048) is None
+    assert m1_qsa.try_sparse(q, large, large, ids, 32512) is q
 
 
 @pytest.mark.parametrize("query_heads", [24, 16])
@@ -95,6 +146,7 @@ def test_qwen4_sparse_gqa_route_forwards_compact_blocks_and_transposes(
         values,
         blocks,
         q_offset=10,
+        compress_ratio=4,
     )
     assert output is not None
     mx.eval(output)
@@ -125,6 +177,7 @@ def test_qwen4_sparse_gqa_route_fails_closed_outside_production_geometry(
             keys,
             blocks,
             q_offset=2,
+            compress_ratio=4,
         )
         is None
     )
@@ -146,7 +199,8 @@ def test_qwen4_prefill_restores_chronological_selected_order(monkeypatch):
 
     monkeypatch.setattr(qsa_fast, "_native_topk_indices", lambda *a, **k: None)
 
-    def capture(q, k, v, selected, *, q_offset):
+    def capture(q, k, v, selected, *, q_offset, compress_ratio):
+        assert compress_ratio == 2
         del k, v, q_offset
         captured.append(selected)
         return mx.zeros((1, q.shape[2], 24, 256), dtype=q.dtype)
@@ -466,7 +520,9 @@ def test_gathered_qsa_routes_through_nax_and_matches_native(monkeypatch):
     monkeypatch.setattr(qsa_nax, "sparse_gqa_attention", spy)
     monkeypatch.setattr(qsa_fast, "_NAX_QSA_MAIN_DISABLED", False)
     routed = qsa_fast._nax_sparse_gqa_attention(q, k, v, sel, q_offset=q_offset)
-    native = qsa_fast._native_sparse_gqa_attention(q, k, v, sel, q_offset=q_offset)
+    native = qsa_fast._native_sparse_gqa_attention(
+        q, k, v, sel, q_offset=q_offset, compress_ratio=4
+    )
     assert calls == [q_offset]
     assert routed is not None and native is not None
     mx.eval(routed, native)

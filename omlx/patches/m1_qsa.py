@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """M1 Ultra: one SIMD group per eight-head Qwen4 sparse attention tile."""
+
 import functools
+import logging
 
 import mlx.core as mx
 
 from .m1_ultra import is_m1_ultra
 
 SPLIT_AT = 32768
-_disabled = False
+_failed = set()
 _proven = set()
 
 _PREFIX = r"""
@@ -115,44 +117,52 @@ SOURCE = _PREFIX + _JOINT + _BODY
 
 
 @functools.cache
-def kernel(split):
+def _kernel(split):
     names = ["q", "k", "k1", "v", "v1"] if split else ["q", "k", "v"]
     return mx.fast.metal_kernel(
         name="m1_qsa_heads" if split else "m1_qsa",
-        input_names=names + ["idx", "offset"], output_names=["y"],
+        input_names=names + ["idx", "offset"],
+        output_names=["y"],
         source=_PREFIX + _SPLIT + _BODY if split else SOURCE,
         ensure_row_contiguous=True,
     )
 
 
-def sparse(q, k, v, idx, offset):
+def _sparse(q, k, v, idx, offset, split):
     # Reserved KV has a gap between heads. Each head's live prefix is
     # contiguous, so passing the views separately avoids two full copies.
-    split = k.shape[2] >= SPLIT_AT
     kv = [k[:, :1], k[:, 1:], v[:, :1], v[:, 1:]] if split else [k, v]
-    return kernel(split)(
+    return _kernel(split)(
         inputs=[q, *kv, mx.contiguous(idx), offset],
-        grid=(q.shape[2] * 32, 2, 1), threadgroup=(32, 1, 1),
-        output_shapes=[q.shape], output_dtypes=[q.dtype],
+        grid=(q.shape[2] * 32, 2, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[q.shape],
+        output_dtypes=[q.dtype],
     )[0]
 
 
 def try_sparse(q, k, v, idx, offset):
     """Called after qsa_fast's native shape, dtype and offset checks."""
-    global _disabled
+    split = k.shape[2] >= SPLIT_AT
     if (
-        _disabled or q.dtype != mx.float16 or q.shape[1] != 16
-        or q.shape[2] < 256 or offset < 2048 or k.shape[2] > 65536
+        split in _failed
+        or q.dtype != mx.float16
+        or q.shape[1] != 16
+        or q.shape[2] < 256
+        or offset < 2048
+        or k.shape[2] > 65536
         or not is_m1_ultra()
     ):
         return None
     try:
-        out = sparse(q, k, v, idx, offset)
-        split = k.shape[2] >= SPLIT_AT
+        out = _sparse(q, k, v, idx, offset, split)
         if split not in _proven:
             mx.eval(out)
             _proven.add(split)
         return out
-    except RuntimeError:
-        _disabled = True
+    except RuntimeError as error:
+        _failed.add(split)
+        logging.getLogger(__name__).warning(
+            "M1 Ultra sparse attention failed (split=%s): %s", split, error
+        )
         return None
