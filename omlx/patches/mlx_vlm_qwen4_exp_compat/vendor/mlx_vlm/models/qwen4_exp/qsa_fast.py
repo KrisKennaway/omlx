@@ -1786,8 +1786,9 @@ def _native_topk_indices(scores: mx.array, topk: int) -> mx.array | None:
             _NATIVE_QSA_TOPK_DISABLED = True
             return None
         indices = m1_qsa_topk.select(scores)
-        if indices is None:
-            indices = fast.qsa_topk_indices(scores, topk=topk).astype(mx.int32)
+        if indices is not None:
+            return indices
+        indices = fast.qsa_topk_indices(scores, topk=topk).astype(mx.int32)
         if not _NATIVE_QSA_TOPK_PROVEN:
             mx.eval(indices)
             _NATIVE_QSA_TOPK_PROVEN = True
