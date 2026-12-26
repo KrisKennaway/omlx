@@ -49,3 +49,16 @@ def test_dense_projection_bits(bits, rows):
         else:
             actual = x @ mx.contiguous(patch._expand(p).T)
         assert mx.array_equal(expected.view(mx.uint16), actual.view(mx.uint16)).item()
+
+
+def test_attention_linear_matches_prefill_and_decode():
+    if not patch.is_m1_ultra():
+        pytest.skip("M1 Ultra only")
+    for inputs, outputs in ((5376, 8192), (5376, 2048), (8192, 5376)):
+        p = nn.QuantizedLinear(inputs, outputs, bias=False, bits=6, group_size=64)
+        p.set_dtype(mx.float16)
+        x = mx.random.normal((1, 2048, inputs), key=mx.random.key(87)).astype(mx.float16)
+        expected, decode = p(x), p(x[:, :1])
+        p.__class__ = patch._AttentionLinear
+        assert mx.array_equal(expected.view(mx.uint16), p(x).view(mx.uint16)).item()
+        assert mx.array_equal(decode.view(mx.uint16), p(x[:, :1]).view(mx.uint16)).item()

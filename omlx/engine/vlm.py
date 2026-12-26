@@ -2974,9 +2974,13 @@ class VLMBatchedEngine(BaseEngine):
         # launch each per layer, for decode and speculative verify rows.
         if self.model_type == "gemma4":
             try:
-                from ..patches.gemma4_dense_prefill import apply_gemma4_dense_prefill_patch
+                from ..patches.gemma4_dense_prefill import (
+                    apply_gemma4_attention_prefill,
+                    apply_gemma4_dense_prefill_patch,
+                )
 
                 apply_gemma4_dense_prefill_patch()
+                apply_gemma4_attention_prefill(self._vlm_model)
             except Exception:
                 logger.debug("Gemma 4 dense prefill patch not applied", exc_info=True)
 

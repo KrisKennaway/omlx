@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""M1 Ultra FP16 prefill for Gemma 4's 31B dense feed-forward layers."""
+"""M1 Ultra FP16 prefill for Gemma 4's 31B dense language layers."""
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -32,6 +32,45 @@ def _expand(p):
 def _project_up(p, x):
     # Put the wide dimension on the left for the two expanding projections.
     return mx.contiguous((_expand(p) @ x[0].T).T)[None]
+
+
+class _AttentionLinear(nn.QuantizedLinear):
+    def __call__(self, x):
+        if not (
+            x.ndim == 3
+            and x.shape[0] == 1
+            and x.shape[1] in (2047, 2048)
+            and x.dtype == mx.float16
+            and self.scales.dtype == self.biases.dtype == mx.float16
+            and is_m1_ultra()
+        ):
+            return super().__call__(x)
+        outputs = self.weight.shape[0]
+        if outputs == 5376:
+            return x @ mx.contiguous(_expand(self).T)
+        if outputs in (8192, 16384):
+            return _project_up(self, x)
+        return x @ _expand(self).T
+
+
+def apply_gemma4_attention_prefill(model):
+    if not is_m1_ultra():
+        return
+    backbone = getattr(getattr(model, "language_model", None), "model", None)
+    layers = getattr(backbone, "layers", ())
+    if len(layers) != 60:
+        return
+    for layer in layers:
+        attn = layer.self_attn
+        for name, sizes in (
+            ("q_proj", ((5376, 8192), (5376, 16384))),
+            ("k_proj", ((5376, 4096), (5376, 2048))),
+            ("v_proj", ((5376, 4096),)),
+            ("o_proj", ((8192, 5376), (16384, 5376))),
+        ):
+            p = getattr(attn, name, None)
+            if any(_supported(p, inputs, outputs) for inputs, outputs in sizes):
+                p.__class__ = _AttentionLinear
 
 
 def apply_gemma4_dense_prefill_patch():
