@@ -138,6 +138,29 @@ def _global(q, k, v):
     return mx.fast.scaled_dot_product_attention(q, k, v, scale=1.0, mask="causal")
 
 
+def _compact(cache, keys, values, output):
+    """Keep the chronological suffix that the next cache update would retain."""
+    from mlx_vlm.models.cache import RotatingKVCache
+
+    if not (
+        type(cache) is RotatingKVCache
+        and cache.keep == 0
+        and cache.max_size == 1024
+        and cache.keys is keys
+        and cache.values is values
+        and cache._idx == keys.shape[2] > cache.max_size
+    ):
+        return output
+    k = mx.contiguous(keys[:, :, -cache.max_size :])
+    v = mx.contiguous(values[:, :, -cache.max_size :])
+    # The caller still attends to the full interval. Schedule the copies before
+    # the next layer so that each larger backing allocation can be released.
+    result = mx.depends(output, [k, v])
+    cache.keys, cache.values = k, v
+    cache._idx = cache.max_size
+    return result
+
+
 def apply_gemma4_window_prefill(model):
     if not is_m1_ultra() or mx.__version__ != "0.32.5":
         return
@@ -209,7 +232,7 @@ def apply_gemma4_window_prefill(model):
             and is_m1_ultra()
         ):
             try:
-                return _window(queries, keys, values)
+                return _compact(cache, keys, values, _window(queries, keys, values))
             except (RuntimeError, ValueError):
                 _state.mask = None
                 logger.debug("Window kernel unavailable; using MLX SDPA", exc_info=True)
