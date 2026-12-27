@@ -276,6 +276,22 @@ def get_gpu_core_count() -> Optional[int]:
 _GPU_GENERATION: Optional[int] = None
 
 
+@functools.cache
+def _gpu_is_m1_ultra() -> bool:
+    if not mx.metal.is_available():
+        return False
+    info = mx.device_info(mx.gpu)
+    return (
+        info.get("architecture") == "applegpu_g13d"
+        and info.get("device_name") == "Apple M1 Ultra"
+    )
+
+
+def is_m1_ultra() -> bool:
+    """Return whether MLX is using the M1 Ultra GPU, not just generation 13."""
+    return HAS_MLX and mx.default_device() == mx.gpu and _gpu_is_m1_ultra()
+
+
 def get_apple_gpu_generation() -> int:
     """Apple GPU family generation from MLX's architecture string.
 
