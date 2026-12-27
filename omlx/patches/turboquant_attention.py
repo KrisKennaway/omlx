@@ -1157,6 +1157,10 @@ def apply_turboquant_attention_patch() -> bool:
             continue
         if hasattr(mod, "scaled_dot_product_attention"):
             func = getattr(mod, "scaled_dot_product_attention")
+            if getattr(func, "_omlx_window", False) is True:
+                # Keep Gemma's FP16-only route; packed KV must reach TurboQuant.
+                func._omlx_fallback = patched_sdpa
+                continue
             if func is original_sdpa or func is not patched_sdpa:
                 setattr(mod, "scaled_dot_product_attention", patched_sdpa)
 
