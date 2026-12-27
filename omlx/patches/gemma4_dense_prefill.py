@@ -5,6 +5,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from ..utils.hardware import is_m1_ultra
+from . import gemma4_affine_transpose as affine
 
 
 def _supported(p, inputs, outputs):
@@ -47,6 +48,8 @@ class _AttentionLinear(nn.QuantizedLinear):
             return super().__call__(x)
         outputs = self.weight.shape[0]
         if outputs == 5376:
+            if affine.ready():
+                return x @ affine.expand(self.weight, self.scales, self.biases, self.bits)
             return x @ mx.contiguous(_expand(self).T)
         if outputs in (8192, 16384):
             return _project_up(self, x)
@@ -76,14 +79,24 @@ def apply_gemma4_attention_prefill(model):
 def _project_down(p, h):
     # Split output channels, not the reduction axis. Keep the row guard:
     # smaller GEMMs can trigger split-K and change the result.
+    if h.shape[1] <= 1024 and affine.ready():
+        return h @ affine.expand(p.weight, p.scales, p.biases, p.bits)
     halves = zip(*(mx.split(t, 2, axis=0) for t in (p.weight, p.scales, p.biases)))
     outputs = []
     for weight, scales, biases in halves:
-        w = mx.dequantize(
-            weight, scales, biases, group_size=p.group_size, bits=p.bits, mode=p.mode
-        )
-        outputs.append(h @ mx.contiguous(w.T))
+        if affine.ready():
+            rhs = affine.expand(weight, scales, biases, p.bits)
+        else:
+            rhs = mx.contiguous(mx.dequantize(
+                weight, scales, biases, group_size=p.group_size, bits=p.bits, mode=p.mode
+            ).T)
+        outputs.append(h @ rhs)
     return mx.concatenate(outputs, axis=-1)
+
+
+def _up_halves(p, t):
+    for w, s, b in zip(*(mx.split(a, 2, axis=0) for a in (p.weight, p.scales, p.biases))):
+        yield mx.dequantize(w, s, b, group_size=64, bits=p.bits) @ t
 
 
 def apply_gemma4_dense_prefill_patch():
@@ -91,6 +104,7 @@ def apply_gemma4_dense_prefill_patch():
         return
     from mlx_vlm.models.gemma4 import language
 
+    affine.ready()
     original = language.MLP.__call__
     if getattr(original, "_omlx_dense_prefill", False):
         return
@@ -99,10 +113,11 @@ def apply_gemma4_dense_prefill_patch():
         if not (
             x.ndim == 3
             and x.shape[0] == 1
-            and 768 <= x.shape[1] <= 2048
+            and 448 <= x.shape[1] <= 2048
             and x.shape[2] == 5376
             and x.dtype == mx.float16
             and is_m1_ultra()
+            and (x.shape[1] >= 768 or affine.ready())
             and _supported(self.gate_proj, 5376, 21504)
             and _supported(self.up_proj, 5376, 21504)
             and _supported(self.down_proj, 21504, 5376)
@@ -110,7 +125,12 @@ def apply_gemma4_dense_prefill_patch():
             return original(self, x)
         # Run pointwise GeGLU before transposing, so only one copy is needed.
         t = x[0].T
-        h = language.geglu(_expand(self.gate_proj) @ t, _expand(self.up_proj) @ t)
+        if x.shape[1] < 768:
+            # At short lengths the full expansion buffers dominate peak memory.
+            halves = zip(_up_halves(self.gate_proj, t), _up_halves(self.up_proj, t))
+            h = mx.concatenate([language.geglu(g, u) for g, u in halves])
+        else:
+            h = language.geglu(_expand(self.gate_proj) @ t, _expand(self.up_proj) @ t)
         return _project_down(self.down_proj, mx.contiguous(h.T)[None])
 
     forward._omlx_dense_prefill = True
