@@ -47,7 +47,7 @@ def test_dense_projection_bits(bits, rows):
         if inputs == 5376:
             actual = patch._project_up(p, x)
         else:
-            actual = x @ mx.contiguous(patch._expand(p).T)
+            actual = patch._project_down(p, x)
         assert mx.array_equal(expected.view(mx.uint16), actual.view(mx.uint16)).item()
 
 

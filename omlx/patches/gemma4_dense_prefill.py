@@ -73,6 +73,19 @@ def apply_gemma4_attention_prefill(model):
                 p.__class__ = _AttentionLinear
 
 
+def _project_down(p, h):
+    # Split output channels, never the reduction axis. Both GEMMs therefore
+    # retain the original dot-product order with smaller temporary weights.
+    halves = zip(*(mx.split(t, 2, axis=0) for t in (p.weight, p.scales, p.biases)))
+    outputs = []
+    for weight, scales, biases in halves:
+        w = mx.dequantize(
+            weight, scales, biases, group_size=p.group_size, bits=p.bits, mode=p.mode
+        )
+        outputs.append(h @ mx.contiguous(w.T))
+    return mx.concatenate(outputs, axis=-1)
+
+
 def apply_gemma4_dense_prefill_patch():
     if not is_m1_ultra():
         return
@@ -92,10 +105,10 @@ def apply_gemma4_dense_prefill_patch():
             and _supported(self.down_proj, 21504, 5376)
         ):
             return original(self, x)
-        # Expand only for this chunk. A contiguous transposed right operand
-        # is faster for the contracting projection than the up layout.
-        h = language.geglu(_project_up(self.gate_proj, x), _project_up(self.up_proj, x))
-        return h @ mx.contiguous(_expand(self.down_proj).T)
+        # Run pointwise GeGLU before transposing, so only one copy is needed.
+        t = x[0].T
+        h = language.geglu(_expand(self.gate_proj) @ t, _expand(self.up_proj) @ t)
+        return _project_down(self.down_proj, mx.contiguous(h.T)[None])
 
     forward._omlx_dense_prefill = True
     language.MLP.__call__ = forward
