@@ -5,7 +5,11 @@ from types import SimpleNamespace
 from omlx.patches import gemma4_window_prefill as window
 
 
-@pytest.mark.parametrize("m,s", [(2047, 2047), (2048, 2048), (2047, 3070), (2048, 3071)])
+@pytest.mark.parametrize(
+    "m,s",
+    [(768, 1791), (1025, 1025), (1281, 2304), (1537, 1537), (1793, 2816),
+     (2047, 2047), (2048, 2048), (2047, 3070), (2048, 3071)],
+)
 def test_window_bits(m, s):
     if not window.is_m1_ultra() or mx.__version__ != "0.32.5":
         pytest.skip("M1 Ultra, MLX 0.32.5 only")

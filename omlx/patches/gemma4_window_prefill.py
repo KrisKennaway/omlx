@@ -66,8 +66,13 @@ def _kernel():
 def _window(q, k, v):
     m, s = q.shape[2], k.shape[2]
     parts = []
-    for i in range(0, m, 256):
+    i = 0
+    while i < m:
         j = min(i + 256, m)
+        # A one-row final block would dispatch GEMV, changing FP16 bits.
+        # Move the boundary by one whole softmax group instead.
+        if 0 < m - j < 64:
+            j -= 128
         lo = max(0, (s - m + i - 1023) // 128 * 128)
         hi = min(s, (s - m + j + 127) // 128 * 128)
         rows, width = j - i, hi - lo
@@ -82,6 +87,7 @@ def _window(q, k, v):
             output_dtypes=[mx.float16],
         )[0]
         parts.append((probs @ v[:, :, None, lo:hi]).reshape(1, 32, rows, 256))
+        i = j
     return mx.concatenate(parts, axis=2)
 
 
@@ -148,7 +154,10 @@ def apply_gemma4_window_prefill(model):
             mm_token_type_ids is None
             and getattr(self, "_omlx_window_ready", False)
             and getattr(language.scaled_dot_product_attention, "_omlx_window", False)
-            and h.shape in ((1, 2047, 5376), (1, 2048, 5376))
+            and h.ndim == 3
+            and h.shape[0] == 1
+            and 768 <= h.shape[1] <= 2048
+            and h.shape[2] == 5376
             and h.dtype == mx.float16
             and is_m1_ultra()
             and result
@@ -156,7 +165,7 @@ def apply_gemma4_window_prefill(model):
             and result[0].ndim == 2
         ):
             m, s = result[0].shape
-            if m == h.shape[1] and s - m in (0, 1023) and _matches(result[0], m, s):
+            if m == h.shape[1] and s > 1024 and s - m in (0, 1023) and _matches(result[0], m, s):
                 _state.mask = weakref.ref(result[0])
         return result
 
