@@ -226,7 +226,7 @@ def apply_gemma4_window_prefill(model):
             and isinstance(keys, mx.array)
             and isinstance(values, mx.array)
             and keys.ndim == 4
-            and 32768 <= keys.shape[2] <= 131072
+            and 32768 <= keys.shape[2] <= 260096
             and (keys.shape[2] - queries.shape[2]) % 2048 == 0
             and keys.shape == values.shape == (1, 4, keys.shape[2], 512)
             and queries.dtype == keys.dtype == values.dtype == mx.float16

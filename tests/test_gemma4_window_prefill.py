@@ -32,6 +32,20 @@ def test_mask_excludes_padding_and_overlays():
     assert not window._matches("causal", 2048, 3071)
 
 
+@pytest.mark.parametrize("rows", [127, 128])
+def test_global_head_pairs_preserve_attention_bits(rows):
+    if not window.is_m1_ultra() or mx.__version__ != "0.32.5":
+        pytest.skip("M1 Ultra, MLX 0.32.5 only")
+    from omlx.patches.qwen35_fa256_attention import _m1_chunked_sdpa
+
+    q = mx.random.normal((1, 32, rows, 512), key=mx.random.key(13)).astype(mx.float16)
+    k = mx.random.normal((1, 4, 51200, 512), key=mx.random.key(14)).astype(mx.float16)
+    v = mx.random.normal((1, 4, 51200, 512), key=mx.random.key(15)).astype(mx.float16)
+    ref = _m1_chunked_sdpa(q, k, v, 1.0, 64)
+    actual = window._global(q, k, v)
+    assert mx.array_equal(ref.view(mx.uint16), actual.view(mx.uint16)).item()
+
+
 @pytest.mark.parametrize("next_rows", [1, 7, 2048])
 def test_compact_preserves_next_update_and_snapshot(next_rows):
     from mlx_vlm.models.cache import RotatingKVCache
