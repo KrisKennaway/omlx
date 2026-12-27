@@ -27,6 +27,8 @@ def test_fallback_and_idempotence(monkeypatch):
     assert language.MLP.__call__ is patched
     for shape, dtype in (
         ((1, 1, 5376), mx.float16),
+        ((1, 767, 5376), mx.float16),
+        ((1, 2049, 5376), mx.float16),
         ((2, 2048, 5376), mx.float16),
         ((1, 2048, 5376), mx.bfloat16),
     ):
@@ -62,3 +64,34 @@ def test_attention_linear_matches_prefill_and_decode():
         p.__class__ = patch._AttentionLinear
         assert mx.array_equal(expected.view(mx.uint16), p(x).view(mx.uint16)).item()
         assert mx.array_equal(decode.view(mx.uint16), p(x[:, :1]).view(mx.uint16)).item()
+
+
+@pytest.mark.parametrize("bits,rows", [(6, 768), (8, 1535)])
+def test_real_mlp_tail_matches_stock(monkeypatch, bits, rows):
+    from mlx_vlm.models.gemma4 import language
+
+    if not patch.is_m1_ultra():
+        pytest.skip("M1 Ultra only")
+    monkeypatch.setattr(language.MLP, "__call__", language.MLP.__call__)
+    patch.apply_gemma4_dense_prefill_patch()
+    m = language.MLP.__new__(language.MLP)
+    nn.Module.__init__(m)
+    for name, inputs, outputs in (
+        ("gate_proj", 5376, 21504),
+        ("up_proj", 5376, 21504),
+        ("down_proj", 21504, 5376),
+    ):
+        setattr(m, name, nn.QuantizedLinear(inputs, outputs, bias=False, bits=bits, group_size=64))
+    m.set_dtype(mx.float16)
+    x = mx.random.normal((1, rows, 5376), key=mx.random.key(63)).astype(mx.float16)
+    ref = m.down_proj(language.geglu(m.gate_proj(x), m.up_proj(x)))
+    calls = []
+    down = patch._project_down
+
+    def observe(p, h):
+        calls.append(h.shape)
+        return down(p, h)
+
+    monkeypatch.setattr(patch, "_project_down", observe)
+    assert mx.array_equal(m(x).view(mx.uint16), ref.view(mx.uint16)).item()
+    assert calls == [(1, rows, 21504)]

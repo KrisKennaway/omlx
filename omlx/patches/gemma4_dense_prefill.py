@@ -39,7 +39,7 @@ class _AttentionLinear(nn.QuantizedLinear):
         if not (
             x.ndim == 3
             and x.shape[0] == 1
-            and x.shape[1] in (2047, 2048)
+            and 1023 <= x.shape[1] <= 2048
             and x.dtype == mx.float16
             and self.scales.dtype == self.biases.dtype == mx.float16
             and is_m1_ultra()
@@ -74,8 +74,8 @@ def apply_gemma4_attention_prefill(model):
 
 
 def _project_down(p, h):
-    # Split output channels, never the reduction axis. Both GEMMs therefore
-    # retain the original dot-product order with smaller temporary weights.
+    # Split output channels, not the reduction axis. Keep the row guard:
+    # smaller GEMMs can trigger split-K and change the result.
     halves = zip(*(mx.split(t, 2, axis=0) for t in (p.weight, p.scales, p.biases)))
     outputs = []
     for weight, scales, biases in halves:
@@ -97,7 +97,10 @@ def apply_gemma4_dense_prefill_patch():
 
     def forward(self, x):
         if not (
-            x.shape in ((1, 2047, 5376), (1, 2048, 5376))
+            x.ndim == 3
+            and x.shape[0] == 1
+            and 768 <= x.shape[1] <= 2048
+            and x.shape[2] == 5376
             and x.dtype == mx.float16
             and is_m1_ultra()
             and _supported(self.gate_proj, 5376, 21504)
