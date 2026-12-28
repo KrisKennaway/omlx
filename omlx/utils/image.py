@@ -538,12 +538,23 @@ def compute_per_image_hashes(images: List[Image.Image]) -> List[str]:
     return hashes
 
 
-def image_hash_prefixes(images: list[Image.Image]) -> list[str]:
-    """``compute_image_hash(images[:k])`` for every k, in one pass."""
+def image_hash_prefixes(
+    images: list[Image.Image], *, per_image: list[str] | None = None
+) -> list[str]:
+    """Hash every prefix and optionally collect individual feature cache keys."""
     cumulative = hashlib.sha256()
     prefixes: list[str] = []
     for img in images:
-        cumulative.update(f"{img.size[0]}x{img.size[1]}".encode())
-        cumulative.update(img.convert("RGB").tobytes())
-        prefixes.append(cumulative.copy().hexdigest())
+        dimensions = f"{img.width}x{img.height}".encode()
+        pixels = (img if img.mode == "RGB" else img.convert("RGB")).tobytes()
+        cumulative.update(dimensions)
+        cumulative.update(pixels)
+        prefixes.append(cumulative.hexdigest())
+        if per_image is not None:
+            if len(prefixes) == 1:
+                per_image.append(prefixes[0])
+            else:
+                digest = hashlib.sha256(dimensions)
+                digest.update(pixels)
+                per_image.append(digest.hexdigest())
     return prefixes

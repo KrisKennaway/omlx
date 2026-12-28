@@ -551,6 +551,14 @@ class TestComputeImageHash:
             compute_image_hash(images[:i]) for i in range(1, len(images) + 1)
         ]
 
+    def test_shared_image_hashes_match_independent_cache_keys(self):
+        rgb = _make_test_image(9, 7, "green")
+        images = [rgb, _make_test_image(5, 2, "blue").convert("RGBA"), rgb]
+        individual = []
+        prefixes = image_hash_prefixes(images, per_image=individual)
+        assert individual == compute_per_image_hashes(images)
+        assert prefixes == [compute_image_hash(images[:i]) for i in range(1, 4)]
+
 
 class TestComputePerImageHashes:
     """Tests for compute_per_image_hashes()."""
