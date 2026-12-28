@@ -3014,6 +3014,13 @@ class VLMBatchedEngine(BaseEngine):
                 logger.debug("Gemma 4 dense prefill patch not applied", exc_info=True)
 
             try:
+                from ..patches.gemma4_window_prefill import apply_gemma4_window_prefill
+
+                apply_gemma4_window_prefill(self._vlm_model)
+            except Exception:
+                logger.debug("Gemma 4 window prefill patch not applied", exc_info=True)
+
+            try:
                 from ..patches.gemma4_moe_decode import apply_gemma4_moe_decode_patch
 
                 apply_gemma4_moe_decode_patch()
