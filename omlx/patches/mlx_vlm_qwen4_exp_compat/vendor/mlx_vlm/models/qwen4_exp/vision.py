@@ -26,7 +26,26 @@ SOFTWARE.
 
 import mlx.core as mx
 
+from omlx.utils.hardware import is_m1_ultra
+
 from ..qwen3_vl import VisionModel as Qwen3VLVisionModel
+from ..qwen3_vl.vision import apply_rotary_pos_emb_vision
+
+
+@mx.compile
+def _prepare_qkv(projected, rotary):
+    q, k, v = mx.split(projected.reshape(-1, 3, 16, 72).transpose(1, 0, 2, 3), 3)
+    q = apply_rotary_pos_emb_vision(q[None], rotary)[0]
+    k = apply_rotary_pos_emb_vision(k[None], rotary)[0]
+    return tuple(x.transpose(0, 2, 1, 3) for x in (q, k, v))
+
+
+def _single_image_block(block, x, rotary):
+    attn = block.attn
+    q, k, v = _prepare_qkv(attn.qkv(block.norm1(x)), rotary)
+    y = mx.fast.scaled_dot_product_attention(q, k, v, scale=attn.scale)
+    x = x + attn.proj(y.transpose(0, 2, 1, 3).reshape(x.shape))
+    return x + block.mlp(block.norm2(x))
 
 
 class VisionModel(Qwen3VLVisionModel):
@@ -66,6 +85,23 @@ class VisionModel(Qwen3VLVisionModel):
         seq_len = hidden_states.shape[0]
         hidden_states = hidden_states.reshape(seq_len, -1)
         rotary_pos_emb = rotary_pos_emb.reshape(seq_len, -1)
+
+        # Attention must not span separate images or temporal patches.
+        if (
+            hidden_states.dtype == mx.float16
+            and self.config.num_heads == 16
+            and self.config.hidden_size == 1152
+            and not self.deepstack_visual_indexes
+            and 1024 <= seq_len <= 65536
+            and grid_thw.shape[0] == 1
+            and int(grid_thw[0, 0]) == 1
+            and is_m1_ultra()
+        ):
+            for block in self.blocks:
+                hidden_states = _single_image_block(
+                    block, hidden_states, rotary_pos_emb
+                )
+            return self.merger(hidden_states), []
 
         cu_seqlens = []
         for i in range(grid_thw.shape[0]):
