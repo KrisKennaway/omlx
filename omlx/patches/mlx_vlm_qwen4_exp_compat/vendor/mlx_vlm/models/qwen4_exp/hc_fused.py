@@ -35,7 +35,7 @@ import mlx.nn as nn
 from mlx_vlm.speculative.ops.linear import _target_verify_linear
 
 from omlx.custom_kernels import matrix_rows_qmm
-from omlx.patches import live_rows
+from omlx.patches import live_rows, m1_prefill
 from omlx.patches.module_cache import cached_per_module, stacked_weights
 from omlx.patches.qwen35_verify_qmm import _is_armed as is_verify_armed
 
@@ -1416,6 +1416,8 @@ def prefill_forward(module, hyper_input, write=None, nax=True):
         normed = normed.reshape(hyper_input.shape)
         mix = _down_silu(module.input_mix_weight_down, normed, rows, hc)
         up = _matrix_product(module.input_mix_weight_up, mix, rows)
+        if up is None and type(module.input_mix_weight_up) is nn.QuantizedLinear:
+            up = m1_prefill.project(module.input_mix_weight_up, mix)
         if up is None:
             up = module.input_mix_weight_up(mix)
         if inject is None or width % (256 * _pack_factor(inject.bits)):
