@@ -21,6 +21,18 @@ def _native_available() -> bool:
     )
 
 
+def test_sparse_rejects_two_token_blocks():
+    q = mx.zeros((1, 16, 256, 256), mx.float16)
+    kv = mx.zeros((1, 2, 2304, 256), mx.float16)
+    ids = mx.broadcast_to(mx.arange(512), (1, 256, 512))
+    assert (
+        qsa_fast._native_sparse_gqa_attention(
+            q, kv, kv, ids, q_offset=2048, compress_ratio=2
+        )
+        is None
+    )
+
+
 def test_qwen4_sparse_gqa_route_forwards_compact_blocks_and_transposes(monkeypatch):
     query_heads = 24
     monkeypatch.setattr(qsa_fast, "_NATIVE_MAIN_MIN_ROWS", 0)
@@ -65,6 +77,7 @@ def test_qwen4_sparse_gqa_route_forwards_compact_blocks_and_transposes(monkeypat
         values,
         blocks,
         q_offset=10,
+        compress_ratio=4,
     )
     assert output is not None
     mx.eval(output)
@@ -95,6 +108,7 @@ def test_qwen4_sparse_gqa_route_fails_closed_outside_production_geometry(
             keys,
             blocks,
             q_offset=2,
+            compress_ratio=4,
         )
         is None
     )
@@ -116,7 +130,8 @@ def test_qwen4_prefill_restores_chronological_selected_order(monkeypatch):
 
     monkeypatch.setattr(qsa_fast, "_native_topk_indices", lambda *a, **k: None)
 
-    def capture(q, k, v, selected, *, q_offset):
+    def capture(q, k, v, selected, *, q_offset, compress_ratio):
+        assert compress_ratio == 2
         del k, v, q_offset
         captured.append(selected)
         return mx.zeros((1, q.shape[2], 24, 256), dtype=q.dtype)
@@ -436,7 +451,9 @@ def test_gathered_qsa_routes_through_nax_and_matches_native(monkeypatch):
     monkeypatch.setattr(qsa_nax, "sparse_gqa_attention", spy)
     monkeypatch.setattr(qsa_fast, "_NAX_QSA_MAIN_DISABLED", False)
     routed = qsa_fast._nax_sparse_gqa_attention(q, k, v, sel, q_offset=q_offset)
-    native = qsa_fast._native_sparse_gqa_attention(q, k, v, sel, q_offset=q_offset)
+    native = qsa_fast._native_sparse_gqa_attention(
+        q, k, v, sel, q_offset=q_offset, compress_ratio=4
+    )
     assert calls == [q_offset]
     assert routed is not None and native is not None
     mx.eval(routed, native)
