@@ -25,6 +25,7 @@ SOFTWARE.
 """
 
 import mlx.core as mx
+import mlx.nn as nn
 
 from omlx.utils.hardware import is_m1_ultra
 
@@ -40,12 +41,46 @@ def _prepare_qkv(projected, rotary):
     return tuple(x.transpose(0, 2, 1, 3) for x in (q, k, v))
 
 
+@mx.compile
+def _residual_mlp(x, norm_weight, norm_bias, eps, up, up_bias, down, down_bias):
+    h = mx.fast.layer_norm(x, norm_weight, norm_bias, eps)
+    h = mx.addmm(up_bias, h, up.T)
+    return x + mx.addmm(down_bias, nn.gelu_approx(h), down.T)
+
+
 def _single_image_block(block, x, rotary):
     attn = block.attn
     q, k, v = _prepare_qkv(attn.qkv(block.norm1(x)), rotary)
     y = mx.fast.scaled_dot_product_attention(q, k, v, scale=attn.scale)
     x = x + attn.proj(y.transpose(0, 2, 1, 3).reshape(x.shape))
+    up, down = block.mlp.linear_fc1, block.mlp.linear_fc2
+    if type(up) is nn.Linear and type(down) is nn.Linear:
+        norm = block.norm2
+        return _residual_mlp(
+            x, norm.weight, norm.bias, norm.eps, up.weight, up.bias, down.weight, down.bias
+        )
     return x + block.mlp(block.norm2(x))
+
+
+def _position_grid(tower, height, width):
+    last = tower.num_grid_per_side - 1
+
+    def neighbors(length):
+        coord = mx.linspace(0, last, length)
+        lo = coord.astype(mx.int32)
+        fraction = coord - lo.astype(mx.float32)
+        return (lo, 1 - fraction), (mx.minimum(lo + 1, last), fraction)
+
+    rows, cols = neighbors(height), neighbors(width)
+    corners = []
+    for i, row_weight in rows:
+        for j, col_weight in cols:
+            tile = tower.pos_embed(i[:, None] * tower.num_grid_per_side + j[None, :])
+            weight = row_weight[:, None] * col_weight[None, :]
+            corners.append(tile * weight.astype(tile.dtype)[..., None])
+    grid = sum(corners[1:], corners[0])
+    grid = grid.reshape(height // 2, 2, width // 2, 2, -1)
+    return grid.transpose(0, 2, 1, 3, 4).reshape(height * width, -1)
 
 
 class VisionModel(Qwen3VLVisionModel):
@@ -66,20 +101,33 @@ class VisionModel(Qwen3VLVisionModel):
         grid_thw: mx.array,
         **kwargs,
     ) -> mx.array:
-        """Run the shared Qwen ViT with MLX-safe temporal repeat counts.
-
-        oMLX currently pins mlx-vlm before upstream #1982.  That revision
-        passes a scalar ``mx.array`` as ``mx.repeat(..., repeats=...)``, which
-        newer MLX releases reject.  Qwen4-Exp inherits that tower for both
-        images and videos, so keep the upstream computation verbatim while
-        scalarizing only the temporal repeat count.  This is the same fix
-        shipped by mlx-vlm commit 1249c7d.
-        """
+        """Encode Qwen4 images and videos with per-frame attention boundaries."""
         del kwargs
 
-        hidden_states = self.patch_embed(hidden_states)
-        pos_embeds = self.fast_pos_embed_interpolate(grid_thw)
-        hidden_states = hidden_states + pos_embeds
+        proj = getattr(self.patch_embed, "proj", None)
+        if (
+            type(proj) is nn.Conv3d
+            and hidden_states.dtype == mx.float16
+            and hidden_states.ndim == 2
+            and hidden_states.shape[1] == 1536
+            and 1024 <= hidden_states.shape[0] <= 65536
+            and grid_thw.shape[0] == 1
+            and self.spatial_merge_size == 2
+            and proj.weight.shape == (1152, 2, 16, 16, 3)
+            and proj.weight.dtype == mx.float16
+            and "bias" in proj
+            and is_m1_ultra()
+            and int(grid_thw[0, 0]) == 1
+        ):
+            _, h, w = grid_thw[0].tolist()
+            pixels = hidden_states.reshape(-1, 3, 512).transpose(0, 2, 1)
+            # Conv3d rounds to FP16 before adding the bias. addmm would fuse it.
+            patches = pixels.reshape(-1, 1536) @ proj.weight.reshape(1152, 1536).T
+            hidden_states = (patches + proj.bias) + _position_grid(self, h, w)
+            del patches, pixels
+        else:
+            hidden_states = self.patch_embed(hidden_states)
+            hidden_states = hidden_states + self.fast_pos_embed_interpolate(grid_thw)
         rotary_pos_emb = self.rot_pos_emb(grid_thw)
 
         seq_len = hidden_states.shape[0]

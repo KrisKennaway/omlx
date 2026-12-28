@@ -71,6 +71,32 @@ def test_single_image_attention_matches_segmented_tower(monkeypatch, grid):
     assert mx.array_equal(expected.view(mx.uint16), actual.view(mx.uint16)).item()
 
 
+@pytest.mark.parametrize("height,width", [(32, 32), (34, 46)])
+def test_m1_patch_projection_and_grid_match_stock(monkeypatch, height, width):
+    if not qwen4_vision.is_m1_ultra():
+        pytest.skip("M1 Ultra only")
+    config = _tiny_config().vision_config
+    config.hidden_size = 1152
+    config.num_heads = 16
+    config.patch_size = 16
+    config.num_position_embeddings = 2304
+    tower = qwen4_vision.VisionModel(config)
+    tower.set_dtype(mx.float16)
+    grid = mx.array([[1, height, width]])
+    pixels = mx.random.normal((height * width, 1536), key=mx.random.key(53))
+    pixels = pixels.astype(mx.float16)
+    with monkeypatch.context() as stock:
+        stock.setattr(qwen4_vision, "is_m1_ultra", lambda: False)
+        expected, _ = tower(pixels, grid)
+    monkeypatch.setattr(
+        type(tower.patch_embed),
+        "__call__",
+        lambda *a: pytest.fail("unexpected patch convolution"),
+    )
+    actual, _ = tower(pixels, grid)
+    assert mx.array_equal(expected.view(mx.uint16), actual.view(mx.uint16)).item()
+
+
 def _tiny_config(sparse_layer_type="full_attention"):
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
     from mlx_vlm.models import qwen4_exp
