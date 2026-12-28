@@ -14,6 +14,29 @@ from omlx.utils import hardware
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 
 
+@pytest.mark.parametrize(
+    "info,expected",
+    [
+        ({"architecture": "applegpu_g13d", "device_name": "Apple M1 Ultra"}, True),
+        ({"architecture": "applegpu_g13d", "device_name": "Apple M1 Max"}, False),
+        ({"architecture": "applegpu_g13s", "device_name": "Apple M1"}, False),
+        ({}, False),
+    ],
+)
+def test_m1_ultra_routing_follows_device_switch(monkeypatch, info, expected):
+    original = mx.default_device()
+    monkeypatch.setattr(mx, "device_info", lambda device: info)
+    hardware._gpu_is_m1_ultra.cache_clear()
+    try:
+        mx.set_default_device(mx.gpu)
+        assert hardware.is_m1_ultra() == expected
+        mx.set_default_device(mx.cpu)
+        assert not hardware.is_m1_ultra()
+    finally:
+        hardware._gpu_is_m1_ultra.cache_clear()
+        mx.set_default_device(original)
+
+
 @pytest.fixture
 def qmv_only(monkeypatch):
     monkeypatch.setattr(qwen35_verify_qmm, "is_nax_available", lambda: False)
