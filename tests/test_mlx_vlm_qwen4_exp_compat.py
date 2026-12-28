@@ -19,6 +19,7 @@ import pytest
 from mlx.utils import tree_flatten, tree_map
 from mlx_lm.models.rope_utils import initialize_rope
 from mlx_vlm.tools.parsers import qwen3_coder
+from PIL import Image
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
@@ -43,6 +44,31 @@ from omlx.reasoning_effort import apply_chat_template_with_reasoning_effort_fall
 compat.apply_mlx_vlm_qwen4_exp_compat_patch()
 qwen4_language = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
 qwen4_model = importlib.import_module("mlx_vlm.models.qwen4_exp.qwen4_exp")
+qwen4_processing = importlib.import_module("mlx_vlm.models.qwen4_exp.processing")
+
+
+@pytest.mark.parametrize("width,height", [(512, 320), (333, 478)])
+def test_qwen4_single_image_patch_order_and_rounding(monkeypatch, width, height):
+    monkeypatch.setattr(qwen4_processing, "is_m1_ultra", lambda: True)
+    pixels = np.arange(width * height * 3, dtype=np.uint32).astype(np.uint8)
+    image = Image.fromarray(pixels.reshape(height, width, 3))
+    expected = qwen4_processing.Qwen3VLImageProcessor()([image])
+    actual = qwen4_processing._ImageProcessor()([image])
+    assert isinstance(actual["pixel_values"], mx.array)
+    assert np.array_equal(actual["image_grid_thw"], expected["image_grid_thw"])
+    assert np.array_equal(
+        np.asarray(actual["pixel_values"]).view(np.uint32),
+        expected["pixel_values"].view(np.uint32),
+    )
+
+
+def test_qwen4_image_processor_honors_custom_normalization(monkeypatch):
+    monkeypatch.setattr(qwen4_processing, "is_m1_ultra", lambda: True)
+    image = Image.new("RGB", (128, 128), (71, 113, 192))
+    options = {"image_mean": [0.1, 0.4, 0.6]}
+    expected = qwen4_processing.Qwen3VLImageProcessor(**options)([image])
+    actual = qwen4_processing._ImageProcessor(**options)([image])
+    assert np.array_equal(actual["pixel_values"], expected["pixel_values"])
 
 
 def _tiny_config(sparse_layer_type="full_attention"):
