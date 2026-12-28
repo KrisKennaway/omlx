@@ -14,6 +14,56 @@ from omlx.patches import qwen35_q4_mlp as q4patch
 from omlx.patches.mlx_lm_mtp import cache_rollback, packed_rows
 from omlx.patches.qwen35_deferred_realign import apply_qwen35_deferred_realign_patch
 
+from omlx.patches import m1_prefill, qwen35_q4_mlp
+
+
+def test_m1_q8_without_native_qmm_respects_backend_and_row_limits(monkeypatch):
+    monkeypatch.setattr(qwen35_q4_mlp, "_has_native_qmm", lambda: False)
+    monkeypatch.setattr(m1_prefill, "is_m1_ultra", lambda: True)
+    module = type(
+        "Attention", (nn.Module,), {"__module__": "mlx_vlm.models.qwen4_exp.language"}
+    )()
+    module.q_proj = nn.QuantizedLinear(256, 8192, bias=False, group_size=64, bits=8)
+    module.q_proj.set_dtype(mx.float16)
+    module.k_proj = nn.QuantizedLinear(256, 128, bias=False, group_size=64, bits=4)
+    assert qwen35_q4_mlp.apply_qwen35_q4_prefill_linear_patch(module)
+    assert type(module.k_proj) is nn.QuantizedLinear
+    backend = mx.ones((1, 1535, 8192), mx.float16)
+    x = mx.zeros((1, 1535, 256), mx.float16)
+    monkeypatch.setattr(
+        qwen35_q4_mlp, "_PREFILL_LINEAR_BACKEND", lambda layer, x: backend
+    )
+    assert module.q_proj(x) is backend
+    monkeypatch.setattr(qwen35_q4_mlp, "_PREFILL_LINEAR_BACKEND", None)
+    for rows in (1534, 1535, 4096, 4097):
+        x = mx.zeros((1, rows, 256), mx.float16)
+        assert (m1_prefill.project(module.q_proj, x) is not None) == (
+            1535 <= rows <= 4096
+        )
+    monkeypatch.setattr(m1_prefill, "project", lambda layer, x: backend)
+    assert module.q_proj(x[:, :1535]) is backend
+    assert module.q_proj(x[:, :1]).shape == (1, 1, 8192)
+
+
+@pytest.mark.parametrize(
+    "rows,width,features",
+    [
+        (1535, 2048, 8192),
+        (1665, 2048, 4096),
+        (2048, 4096, 2048),
+        (2559, 256, 8192),
+    ],
+)
+def test_m1_short_q8_prefill_matches_quantized_linear(rows, width, features):
+    if not m1_prefill.is_m1_ultra():
+        pytest.skip("M1 Ultra only")
+    layer = nn.QuantizedLinear(width, features, bias=False, group_size=64, bits=8)
+    layer.scales = layer.scales.astype(mx.float16)
+    layer.biases = layer.biases.astype(mx.float16)
+    x = mx.random.normal((1, rows, width), key=mx.random.key(73)).astype(mx.float16)
+    result = m1_prefill.project(layer, x)
+    assert mx.array_equal(result.view(mx.uint16), layer(x).view(mx.uint16)).item()
+
 
 def _require_q4_kernel():
     from omlx.custom_kernels.quant_matmul import fast

@@ -22,6 +22,7 @@ from mlx_lm.models.activations import swiglu
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.custom_kernels.quant_matmul import fast
 
+from . import m1_prefill
 from .mlx_lm_mtp import packed_rows
 from .mlx_vlm_muse_glimmer_compat import is_applied as muse_glimmer_compat_applied
 from .qwen35_packed_linear import PackedLinear
@@ -477,9 +478,12 @@ class _VLMQuantizedPrefillLinear(nn.QuantizedLinear):
     _route_min_tokens = 2048
     _route_q8_min_tokens = _Q8_MIN_TOKENS
     _route_variant = 8
+    _route_floor = _Q8_BACKEND_MIN_ROWS
 
     def __call__(self, x):
-        if x.ndim == 3 and _can_route_affine_linear(
+        if x.ndim != 3 or x.shape[-2] < self._route_floor:
+            return super().__call__(x)
+        if _can_route_affine_linear(
             self, x, self._route_min_tokens, self._route_q8_min_tokens
         ):
             return _backend_or_qmm(self, x, self._route_variant)
@@ -487,6 +491,9 @@ class _VLMQuantizedPrefillLinear(nn.QuantizedLinear):
             routed = _try_backend(self, x)
             if routed is not None:
                 return routed
+        dense = m1_prefill.project(self, x)
+        if dense is not None:
+            return dense
         return super().__call__(x)
 
 
@@ -502,8 +509,12 @@ class _VLMPackedPrefillLinear(PackedLinear):
 
 def apply_qwen35_q4_prefill_linear_patch(model) -> bool:
     """Route the loaded Qwen projections without replacing their forward graph."""
-    if not _has_native_qmm():
+    native = _has_native_qmm()
+    if not native and not m1_prefill.is_m1_ultra():
         return False
+    _VLMQuantizedPrefillLinear._route_floor = min(
+        _MIN_TOKENS, _Q8_MIN_TOKENS, _Q8_BACKEND_MIN_ROWS
+    )
     _VLMQuantizedPrefillLinear._route_min_tokens = _MIN_TOKENS
     _VLMQuantizedPrefillLinear._route_q8_min_tokens = _Q8_MIN_TOKENS
     _VLMQuantizedPrefillLinear._route_variant = _QMM_VARIANT
@@ -530,6 +541,10 @@ def apply_qwen35_q4_prefill_linear_patch(model) -> bool:
             continue
         for name in projection_names:
             linear = getattr(module, name, None)
+            if not native and not (
+                type(linear) is nn.QuantizedLinear and linear.bits == 8
+            ):
+                continue
             if type(linear) is nn.QuantizedLinear:
                 linear.__class__ = _VLMQuantizedPrefillLinear
                 installed = True
