@@ -133,6 +133,21 @@ def _bounded(model):
 
 
 def _global(q, k, v):
+    if k.shape[2] > 49152:
+        from .qwen35_fa256_attention import _m1_chunked_sdpa
+
+        # Bound each score buffer to 16 query heads and 64 rows. Keep
+        # complete GQA groups and the full softmax width for every query.
+        # A single KV head can dispatch split-K and change FP16 results.
+        return mx.concatenate(
+            [
+                _m1_chunked_sdpa(
+                    q[:, i * 8 : i * 8 + 16], k[:, i : i + 2], v[:, i : i + 2], 1.0, 64
+                )
+                for i in (0, 2)
+            ],
+            axis=1,
+        )
     # MLX 0.32.5 has native blocked D512. Avoid the older oMLX full-width
     # masked fallback and its per-block host waits on measured prefixes.
     return mx.fast.scaled_dot_product_attention(q, k, v, scale=1.0, mask="causal")
@@ -211,7 +226,7 @@ def apply_gemma4_window_prefill(model):
             and isinstance(keys, mx.array)
             and isinstance(values, mx.array)
             and keys.ndim == 4
-            and 32768 <= keys.shape[2] <= 49152
+            and 32768 <= keys.shape[2] <= 260096
             and (keys.shape[2] - queries.shape[2]) % 2048 == 0
             and keys.shape == values.shape == (1, 4, keys.shape[2], 512)
             and queries.dtype == keys.dtype == values.dtype == mx.float16
