@@ -95,6 +95,9 @@ def test_m1_patch_projection_and_grid_match_stock(monkeypatch, height, width):
     )
     actual, _ = tower(pixels, grid)
     assert mx.array_equal(expected.view(mx.uint16), actual.view(mx.uint16)).item()
+    monkeypatch.setattr(qwen4_vision, "_HEAD_MAJOR_MIN_PATCHES", 1024)
+    packed, _ = tower(pixels, grid)
+    assert mx.array_equal(actual.view(mx.uint16), packed.view(mx.uint16)).item()
 
 
 def _tiny_config(sparse_layer_type="full_attention"):

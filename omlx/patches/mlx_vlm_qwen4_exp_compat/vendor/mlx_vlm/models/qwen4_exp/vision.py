@@ -48,9 +48,16 @@ def _residual_mlp(x, norm_weight, norm_bias, eps, up, up_bias, down, down_bias):
     return x + mx.addmm(down_bias, nn.gelu_approx(h), down.T)
 
 
+_HEAD_MAJOR_MIN_PATCHES = 62500
+
+
 def _single_image_block(block, x, rotary):
     attn = block.attn
     q, k, v = _prepare_qkv(attn.qkv(block.norm1(x)), rotary)
+    if x.shape[0] >= _HEAD_MAJOR_MIN_PATCHES:
+        # At 16 MP, repeated attention reads outweigh a single layout copy.
+        # Packing V also releases its reference to the interleaved projection.
+        q, k, v = mx.contiguous(q), mx.contiguous(k), mx.contiguous(v)
     y = mx.fast.scaled_dot_product_attention(q, k, v, scale=attn.scale)
     x = x + attn.proj(y.transpose(0, 2, 1, 3).reshape(x.shape))
     up, down = block.mlp.linear_fc1, block.mlp.linear_fc2
