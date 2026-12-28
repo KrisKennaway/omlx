@@ -32,6 +32,29 @@ def test_mask_excludes_padding_and_overlays():
     assert not window._matches("causal", 2048, 3071)
 
 
+@pytest.mark.parametrize("next_rows", [1, 7, 2048])
+def test_compact_preserves_next_update_and_snapshot(next_rows):
+    from mlx_vlm.models.cache import RotatingKVCache
+
+    full, compact = RotatingKVCache(1024), RotatingKVCache(1024)
+    for step in (1, 2):
+        t = mx.random.normal((1, 2, 2048, 8), key=mx.random.key(step)).astype(mx.float16)
+        a, b = full.update_and_fetch(t, -t)
+        k, v = compact.update_and_fetch(t, -t)
+        out = window._compact(compact, k, v, k + v)
+        assert mx.array_equal(out, a + b).item()
+        assert compact.offset == full.offset
+        assert compact._idx == compact.keys.shape[2] == 1024
+    restored = RotatingKVCache(1024)
+    restored.prefix_cache_restore(compact.prefix_cache_snapshot())
+    tail = t[:, :, :next_rows]
+    expected = full.update_and_fetch(tail, -tail)
+    actual = restored.update_and_fetch(tail, -tail)
+    assert restored.meta_state == full.meta_state
+    for a, b in zip(expected, actual):
+        assert mx.array_equal(a.view(mx.uint16), b.view(mx.uint16)).item()
+
+
 def test_preflight_evaluation_failure(monkeypatch):
     def fail(*args):
         raise RuntimeError("kernel evaluation failed")
