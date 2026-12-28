@@ -128,7 +128,7 @@ def test_all_hit_skips_image_processor(cache, monkeypatch):
     monkeypatch.setattr("mlx_vlm.utils.prepare_inputs", _no_processor)
     eng = _make_engine(_FakeTower(), cache)
 
-    out = eng._try_build_cached_vision_inputs(f"A{MARKER}B{MARKER}C", imgs)
+    out = eng._try_build_cached_vision_inputs(f"A{MARKER}B{MARKER}C", imgs, hashes)
     assert out is not None
 
     ids = out["input_ids"][0].tolist()
@@ -162,7 +162,9 @@ def test_all_hit_expands_renderer_token_ids(cache):
     eng = _make_engine(_FakeTower(), cache)
     prompt = TokenizedPrompt(f"A{MARKER}B", [50, VS_ID, IT_ID, VE_ID, 51])
 
-    out = eng._try_build_cached_vision_inputs(prompt, imgs)
+    out = eng._try_build_cached_vision_inputs(
+        prompt, imgs, compute_per_image_hashes(imgs)
+    )
 
     assert out["input_ids"][0].tolist() == [50, VS_ID, *[IT_ID] * 4, VE_ID, 51]
 
@@ -189,7 +191,7 @@ def test_partial_miss_processes_only_missing(cache, monkeypatch):
     tower = _FakeTower()
     eng = _make_engine(tower, cache)
 
-    out = eng._try_build_cached_vision_inputs(f"A{MARKER}B{MARKER}C", imgs)
+    out = eng._try_build_cached_vision_inputs(f"A{MARKER}B{MARKER}C", imgs, hashes)
     assert out is not None
     # Only the one missing image reached the processor...
     assert seen == [1]
@@ -213,19 +215,34 @@ def test_partial_miss_processes_only_missing(cache, monkeypatch):
 def test_guard_non_qwen_model(cache):
     eng = _make_engine(_FakeTower(), cache)
     eng._vlm_model.config.model_type = "gemma3"
-    assert eng._try_build_cached_vision_inputs(f"A{MARKER}B", _images()) is None
+    imgs = _images()
+    assert (
+        eng._try_build_cached_vision_inputs(
+            f"A{MARKER}B", imgs, compute_per_image_hashes(imgs)
+        )
+        is None
+    )
 
 
 def test_guard_marker_count_mismatch(cache):
     eng = _make_engine(_FakeTower(), cache)
     # Two images but the prompt carries only one marker triple.
-    assert eng._try_build_cached_vision_inputs(f"A{MARKER}B", _images()) is None
+    imgs = _images()
+    assert (
+        eng._try_build_cached_vision_inputs(
+            f"A{MARKER}B", imgs, compute_per_image_hashes(imgs)
+        )
+        is None
+    )
 
 
 def test_guard_nothing_cached(cache):
     eng = _make_engine(_FakeTower(), cache)
+    imgs = _images()
     assert (
-        eng._try_build_cached_vision_inputs(f"A{MARKER}B{MARKER}C", _images())
+        eng._try_build_cached_vision_inputs(
+            f"A{MARKER}B{MARKER}C", imgs, compute_per_image_hashes(imgs)
+        )
         is None
     )
 
@@ -238,7 +255,7 @@ def test_guard_legacy_entry_without_grid(cache):
     cache.put(hashes[1], _MODEL, mx.full((1, 8), 9.0), grid=[1, 2, 2])
     eng = _make_engine(_FakeTower(), cache)
     assert (
-        eng._try_build_cached_vision_inputs(f"A{MARKER}B{MARKER}C", imgs)
+        eng._try_build_cached_vision_inputs(f"A{MARKER}B{MARKER}C", imgs, hashes)
         is None
     )
 
@@ -262,7 +279,7 @@ def test_guard_stale_grid_rejected(cache, monkeypatch):
     monkeypatch.setattr("mlx_vlm.utils.prepare_inputs", _fake_prepare)
     eng = _make_engine(_FakeTower(), cache)
     # image0 stays a hit; image1 is reprocessed with a fresh grid.
-    out = eng._try_build_cached_vision_inputs(f"A{MARKER}B{MARKER}C", imgs)
+    out = eng._try_build_cached_vision_inputs(f"A{MARKER}B{MARKER}C", imgs, hashes)
     assert out is not None
     assert seen == [1]
     assert out["image_grid_thw"].tolist() == [[1, 4, 4], [1, 2, 2]]

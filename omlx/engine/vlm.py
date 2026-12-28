@@ -92,7 +92,6 @@ from ..specprefill.draft import attach_specprefill_draft
 from ..speculative.dflash import attach_drafter, detach_drafter
 from ..utils.prefix_tokens import encode_prompt, prefix_token_cache_for
 from ..utils.image import (
-    compute_per_image_hashes,
     extract_images_from_messages,
     extract_media_from_messages,
     image_hash_prefixes,
@@ -4143,6 +4142,7 @@ class VLMBatchedEngine(BaseEngine):
         self,
         prompt: str,
         images: List[Any],
+        per_hashes: list[str],
     ) -> Optional[Dict[str, Any]]:
         """Build ``prepare_inputs``-style inputs, preprocessing only cache misses.
 
@@ -4188,7 +4188,6 @@ class VLMBatchedEngine(BaseEngine):
             if prompt.count(marker) != len(images):
                 return None
 
-            per_hashes = compute_per_image_hashes(images)
             feats: List[Optional[mx.array]] = []
             grids: List[Optional[List[int]]] = []
             for h in per_hashes:
@@ -4613,7 +4612,15 @@ class VLMBatchedEngine(BaseEngine):
                 field="messages",
             )
 
-        cumulative_hashes = image_hash_prefixes(images)
+        per_hashes = []
+        cumulative_hashes = image_hash_prefixes(
+            images,
+            per_image=(
+                per_hashes
+                if self._vision_cache is not None and self._vision_cache_enabled
+                else None
+            ),
+        )
         if model_type == QWEN4_EXP_MODEL_TYPE:
             # 0.8.0 and 0.8.1 stored Qwen4 image KV without the h/w MRoPE axes.
             # A new image key keeps those cached blocks from being restored.
@@ -4672,7 +4679,7 @@ class VLMBatchedEngine(BaseEngine):
             inputs["pixel_values_videos"] = mx.array(pixels)
             inputs["video_grid_thw"] = mx.array(grids)
         if num_audios == 0 and num_videos == 0:
-            fast = self._try_build_cached_vision_inputs(prompt, images)
+            fast = self._try_build_cached_vision_inputs(prompt, images, per_hashes)
             if fast is not None:
                 fast_cached_features = fast.pop("cached_image_features", None)
                 inputs = fast
@@ -4948,7 +4955,6 @@ class VLMBatchedEngine(BaseEngine):
                 # Fast path already assembled the combined features.
                 and fast_cached_features is None
             ):
-                per_hashes = compute_per_image_hashes(images)
                 cached_per_image = [
                     self._vision_cache.get(h, self._model_name) for h in per_hashes
                 ]
