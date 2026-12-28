@@ -43,6 +43,61 @@ from omlx.reasoning_effort import apply_chat_template_with_reasoning_effort_fall
 compat.apply_mlx_vlm_qwen4_exp_compat_patch()
 qwen4_language = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
 qwen4_model = importlib.import_module("mlx_vlm.models.qwen4_exp.qwen4_exp")
+qwen4_vision = importlib.import_module("mlx_vlm.models.qwen4_exp.vision")
+
+
+@pytest.mark.parametrize(
+    "grid",
+    [[[1, 32, 32]], [[1, 16, 32], [1, 32, 16]], [[2, 16, 32]]],
+)
+def test_single_image_attention_matches_segmented_tower(monkeypatch, grid):
+    if not qwen4_vision.is_m1_ultra():
+        pytest.skip("M1 Ultra only")
+    config = _tiny_config().vision_config
+    config.hidden_size = 1152
+    config.num_heads = 16
+    tower = qwen4_vision.VisionModel(config)
+    tower.set_dtype(mx.float16)
+    pixels = mx.random.normal((1024, 3 * 2 * 14 * 14), key=mx.random.key(37))
+    pixels = pixels.astype(mx.float16)
+    with monkeypatch.context() as stock:
+        stock.setattr(qwen4_vision, "is_m1_ultra", lambda: False)
+        expected, _ = tower(pixels, mx.array(grid))
+    prepare = MagicMock(wraps=qwen4_vision._prepare_qkv)
+    monkeypatch.setattr(qwen4_vision, "_prepare_qkv", prepare)
+    actual, deepstack = tower(pixels, mx.array(grid))
+    assert prepare.call_count == int(len(grid) == 1 and grid[0][0] == 1)
+    assert deepstack == []
+    assert mx.array_equal(expected.view(mx.uint16), actual.view(mx.uint16)).item()
+
+
+@pytest.mark.parametrize("height,width", [(32, 32), (34, 46)])
+def test_m1_patch_projection_and_grid_match_stock(monkeypatch, height, width):
+    if not qwen4_vision.is_m1_ultra():
+        pytest.skip("M1 Ultra only")
+    config = _tiny_config().vision_config
+    config.hidden_size = 1152
+    config.num_heads = 16
+    config.patch_size = 16
+    config.num_position_embeddings = 2304
+    tower = qwen4_vision.VisionModel(config)
+    tower.set_dtype(mx.float16)
+    grid = mx.array([[1, height, width]])
+    pixels = mx.random.normal((height * width, 1536), key=mx.random.key(53))
+    pixels = pixels.astype(mx.float16)
+    with monkeypatch.context() as stock:
+        stock.setattr(qwen4_vision, "is_m1_ultra", lambda: False)
+        expected, _ = tower(pixels, grid)
+    monkeypatch.setattr(
+        type(tower.patch_embed),
+        "__call__",
+        lambda *a: pytest.fail("unexpected patch convolution"),
+    )
+    actual, _ = tower(pixels, grid)
+    assert mx.array_equal(expected.view(mx.uint16), actual.view(mx.uint16)).item()
+    monkeypatch.setattr(qwen4_vision, "_HEAD_MAJOR_MIN_PATCHES", 1024)
+    packed, _ = tower(pixels, grid)
+    assert mx.array_equal(actual.view(mx.uint16), packed.view(mx.uint16)).item()
 
 
 def _tiny_config(sparse_layer_type="full_attention"):
