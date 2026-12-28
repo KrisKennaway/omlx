@@ -132,6 +132,12 @@ def _bounded(model):
     return len(bounds) == 50 and mx.all(mx.stack(bounds) < 64).item()
 
 
+def _global(q, k, v):
+    # MLX 0.32.5 has native blocked D512. Avoid the older oMLX full-width
+    # masked fallback and its per-block host waits on measured prefixes.
+    return mx.fast.scaled_dot_product_attention(q, k, v, scale=1.0, mask="causal")
+
+
 def apply_gemma4_window_prefill(model):
     if not is_m1_ultra() or mx.__version__ not in ("0.32.5", "0.33.0"):
         return
@@ -171,6 +177,24 @@ def apply_gemma4_window_prefill(model):
 
     def attention(queries, keys, values, cache, scale, mask, sinks=None):
         ref = getattr(_state, "mask", None)
+        if (
+            ref is not None
+            and ref() is not None
+            and isinstance(mask, str)
+            and mask == "causal"
+            and sinks is None
+            and scale == 1.0
+            and queries.shape in ((1, 32, 2048, 512), (1, 32, 2047, 512))
+            and isinstance(keys, mx.array)
+            and isinstance(values, mx.array)
+            and keys.ndim == 4
+            and 32768 <= keys.shape[2] <= 49152
+            and (keys.shape[2] - queries.shape[2]) % 2048 == 0
+            and keys.shape == values.shape == (1, 4, keys.shape[2], 512)
+            and queries.dtype == keys.dtype == values.dtype == mx.float16
+            and is_m1_ultra()
+        ):
+            return _global(queries, keys, values)
         if (
             ref is not None
             and mask is not None
